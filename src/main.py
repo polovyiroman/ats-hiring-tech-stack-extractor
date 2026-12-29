@@ -7,6 +7,7 @@ from aiohttp import web
 from apify import Actor
 from curl_cffi.requests import AsyncSession
 
+from .ats_clients import RawJob
 from .ats_discovery import (
     derive_company_name_from_domain,
     discover_and_fetch_ats,
@@ -15,6 +16,40 @@ from .ats_discovery import (
 )
 from .jd_analyzer import AnalyzedJob, analyze_job, is_posted_within_days
 from .schemas import build_company_record, build_job_record
+
+EVENT_COMPANY_ENRICHED = "company-enriched"
+EVENT_JOB_EXTRACTED = "job-extracted"
+
+
+async def _safe_charge(event_name: str, count: int = 1) -> Tuple[int, bool]:
+    """
+    Безпечно викликає Actor.charge() для Pay-per-Event монетизації.
+    Повертає (charged_count, limit_reached).
+    Не падає, якщо актор запущено без налаштованого PPE-прайсингу.
+    """
+    if count <= 0:
+        return (0, False)
+    try:
+        result = await Actor.charge(event_name=event_name, count=count)
+        charged = int(getattr(result, "charged_count", count) or 0)
+        limit_reached = bool(getattr(result, "event_charge_limit_reached", False))
+        return (charged, limit_reached)
+    except Exception as exc:
+        Actor.log.debug(f"Actor.charge skipped for '{event_name}': {exc}")
+        return (0, False)
+
+
+def _deduplicate_raw_jobs(jobs: Sequence[RawJob]) -> List[RawJob]:
+    """Прибирає дублікати вакансій за job_id або job_url."""
+    unique: List[RawJob] = []
+    seen: Set[str] = set()
+    for job in jobs:
+        key = (job.job_id or "").strip() or (job.job_url or "").strip() or f"{job.title}|{job.location_raw}"
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(job)
+    return unique
 
 
 def _filter_analyzed_jobs(
@@ -77,7 +112,6 @@ async def _process_target(
         proxy_url=proxy_url,
     )
 
-    # Визначаємо назву компанії
     if board.company_name:
         company_name = board.company_name
     elif clean_domain:
@@ -91,6 +125,14 @@ async def _process_target(
 
     if not board.found:
         status = "error" if board.error else "no_ats_found"
+        meta = {
+            "status": status,
+            "provider": "none",
+            "discovery_method": board.discovery_method or "not_found",
+            "jobs": 0,
+            "techs": [],
+            "billable": False,
+        }
         if output_mode == "per_company":
             rec = build_company_record(
                 domain=display_domain,
@@ -101,12 +143,13 @@ async def _process_target(
                 scan_status=status,
                 error=board.error,
             )
-            return ([rec], {"status": status, "provider": "none", "jobs": 0, "techs": []})
-        return ([], {"status": status, "provider": "none", "jobs": 0, "techs": []})
+            return ([rec], meta)
+        return ([], meta)
 
+    unique_raw_jobs = _deduplicate_raw_jobs(board.jobs)
     all_analyzed = [
         analyze_job(raw_job, company_name=company_name, domain=clean_domain or board.slug)
-        for raw_job in board.jobs
+        for raw_job in unique_raw_jobs
     ]
     matched = _filter_analyzed_jobs(
         all_analyzed,
@@ -140,8 +183,10 @@ async def _process_target(
             {
                 "status": status,
                 "provider": board.provider,
+                "discovery_method": board.discovery_method,
                 "jobs": len(records),
                 "techs": all_techs,
+                "billable": len(records) > 0,
             },
         )
 
@@ -159,8 +204,10 @@ async def _process_target(
         {
             "status": status,
             "provider": board.provider,
+            "discovery_method": board.discovery_method,
             "jobs": max(board.total_jobs_on_board, len(all_analyzed)),
             "techs": all_techs,
+            "billable": True,
         },
     )
 
@@ -172,7 +219,9 @@ def _build_summary_markdown(
     total_dataset_items: int,
     status_counts: Counter[str],
     provider_counts: Counter[str],
+    discovery_counts: Counter[str],
     tech_counts: Counter[str],
+    charged_events: Counter[str],
 ) -> str:
     lines = [
         "# ATS Hiring Signals & JD Tech-Stack Extractor — Run Summary",
@@ -193,6 +242,20 @@ def _build_summary_markdown(
             lines.append(f"- `{provider}`: **{count}**")
     else:
         lines.append("- None detected")
+
+    lines.append("")
+    lines.append("## ATS Discovery Methods")
+    if discovery_counts:
+        for method, count in discovery_counts.most_common():
+            lines.append(f"- `{method}`: **{count}**")
+    else:
+        lines.append("- None")
+
+    if charged_events:
+        lines.append("")
+        lines.append("## Billable Events (Pay-per-Event)")
+        for ev, count in charged_events.most_common():
+            lines.append(f"- `{ev}`: **{count}**")
 
     lines.append("")
     lines.append("## Top 15 Technologies Found in Job Descriptions")
@@ -252,7 +315,7 @@ async def _run_standby_server() -> None:
         include_full = request.query.get("includeFullDescription", "false").lower() == "true"
 
         async with AsyncSession(impersonate="chrome") as session:
-            records, _ = await _process_target(
+            records, meta = await _process_target(
                 session,
                 domain=domain or None,
                 ats_url=ats_url or None,
@@ -264,6 +327,12 @@ async def _run_standby_server() -> None:
                 include_full_description=include_full,
                 proxy_url=None,
             )
+
+        if meta.get("billable") and records:
+            if output_mode == "per_company":
+                await _safe_charge(EVENT_COMPANY_ENRICHED, 1)
+            else:
+                await _safe_charge(EVENT_JOB_EXTRACTED, len(records))
 
         return web.json_response({"count": len(records), "items": records})
 
@@ -306,7 +375,6 @@ async def main() -> None:
         max_concurrency: int = max(1, min(30, int(actor_input.get("maxConcurrency") or 15)))
         proxy_input: Dict[str, Any] = actor_input.get("proxyConfiguration") or {}
 
-        # Формуємо дедуплікований список цілей: (domain, ats_url)
         targets: List[Tuple[Optional[str], Optional[str]]] = []
         seen_keys: Set[str] = set()
 
@@ -338,7 +406,6 @@ async def main() -> None:
             f"(outputMode={output_mode}, maxConcurrency={max_concurrency})."
         )
 
-        # Опціональний проксі (використовується лише для fallback-перевірки /careers)
         proxy_config = None
         if proxy_input.get("useApifyProxy") or proxy_input.get("proxyUrls"):
             proxy_config = await Actor.create_proxy_configuration(actor_proxy_input=proxy_input)
@@ -346,14 +413,19 @@ async def main() -> None:
         semaphore = asyncio.Semaphore(max_concurrency)
         status_counts: Counter[str] = Counter()
         provider_counts: Counter[str] = Counter()
+        discovery_counts: Counter[str] = Counter()
         tech_counts: Counter[str] = Counter()
+        charged_events: Counter[str] = Counter()
         total_pushed = 0
+        budget_exhausted = False
 
         async with AsyncSession(impersonate="chrome") as session:
 
             async def worker(dom: Optional[str], ats_u: Optional[str]) -> None:
-                nonlocal total_pushed
+                nonlocal total_pushed, budget_exhausted
                 async with semaphore:
+                    if budget_exhausted:
+                        return
                     p_url = await proxy_config.new_url() if proxy_config else None
                     try:
                         records, meta = await _process_target(
@@ -371,6 +443,8 @@ async def main() -> None:
                         status_counts[meta["status"]] += 1
                         if meta["provider"] and meta["provider"] != "none":
                             provider_counts[meta["provider"]] += 1
+                        if meta.get("discovery_method"):
+                            discovery_counts[meta["discovery_method"]] += 1
                         for t in meta["techs"]:
                             tech_counts[t] += 1
 
@@ -378,9 +452,24 @@ async def main() -> None:
                             await Actor.push_data(records)
                             total_pushed += len(records)
 
+                            if meta.get("billable"):
+                                if output_mode == "per_company":
+                                    charged, limit_hit = await _safe_charge(EVENT_COMPANY_ENRICHED, 1)
+                                    if charged:
+                                        charged_events[EVENT_COMPANY_ENRICHED] += charged
+                                    if limit_hit:
+                                        budget_exhausted = True
+                                else:
+                                    charged, limit_hit = await _safe_charge(EVENT_JOB_EXTRACTED, len(records))
+                                    if charged:
+                                        charged_events[EVENT_JOB_EXTRACTED] += charged
+                                    if limit_hit:
+                                        budget_exhausted = True
+
                         Actor.log.info(
                             f"[{dom or ats_u}] status={meta['status']} "
-                            f"ats={meta['provider']} jobs={meta['jobs']} techs={len(meta['techs'])}"
+                            f"ats={meta['provider']} via={meta.get('discovery_method')} "
+                            f"jobs={meta['jobs']} techs={len(meta['techs'])}"
                         )
                     except Exception as exc:
                         status_counts["error"] += 1
@@ -388,13 +477,18 @@ async def main() -> None:
 
             await asyncio.gather(*(worker(dom, ats_u) for dom, ats_u in targets))
 
+        if budget_exhausted:
+            Actor.log.warning("Run stopped early because maxTotalChargeUsd budget limit was reached.")
+
         summary_md = _build_summary_markdown(
             total_targets=len(targets),
             output_mode=output_mode,
             total_dataset_items=total_pushed,
             status_counts=status_counts,
             provider_counts=provider_counts,
+            discovery_counts=discovery_counts,
             tech_counts=tech_counts,
+            charged_events=charged_events,
         )
         await Actor.set_value("SUMMARY.md", summary_md, content_type="text/markdown")
         Actor.log.info(f"Finished! Pushed {total_pushed} items to dataset.")
