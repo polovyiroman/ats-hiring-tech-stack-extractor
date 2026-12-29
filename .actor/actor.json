@@ -1,0 +1,19 @@
+{
+    "actorSpecification": 1,
+    "name": "ats-hiring-tech-stack-extractor",
+    "title": "ATS Hiring Signals & JD Tech-Stack Extractor",
+    "description": "Extract live job postings, hiring velocity, salary ranges, buying intent signals, and internal tech stacks directly from company ATS APIs (Greenhouse, Lever, Ashby, Workable, SmartRecruiters, Recruitee, Personio).",
+    "version": "0.1",
+    "meta": {
+        "templateId": "python-empty"
+    },
+    "input": "./input_schema.json",
+    "storages": {
+        "dataset": "./dataset_schema.json"
+    },
+    "dockerfile": "../Dockerfile",
+    "readme": "./README.md",
+    "usesStandbyMode": true,
+    "minMemoryMbytes": 256,
+    "maxMemoryMbytes": 1024
+}
