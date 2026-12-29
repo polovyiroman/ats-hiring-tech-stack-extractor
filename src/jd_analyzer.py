@@ -60,7 +60,7 @@ TECH_NEGATIVE_CONTEXT: Dict[str, re.Pattern[str]] = {
 
 # Суворі патерни прямого внутрішнього володіння стеком (перевіряються ПЕРЕД згадкою технології)
 STRONG_INTERNAL_STACK_BEFORE_RE = re.compile(
-    r"(?:\bwe\s+use\b|\bour\s+(?:tech\s+|technology\s+|data\s+|modern\s+)?stack\b|"
+    r"(?:(?<!everything\s)\bwe\s+use\b|\bour\s+(?:tech\s+|technology\s+|data\s+|modern\s+)?stack\b|"
     r"\bour\s+stack\s+includes\b|\btechnologies\s+we\s+use\b|"
     r"\bpart\s+of\s+our\s+(?:tech\s+|technology\s+)?stack\b|"
     r"\bhosted\s+on\b|\bdeployed\s+on\b|\bin\s+our\s+(?:erp|crm|warehouse|infrastructure)\b|"
@@ -88,7 +88,8 @@ CANDIDATE_SKILL_RE = re.compile(
     r"proficien(?:t|cy)\s+(?:with|in)|familiarity\s+with|knowledge\s+of|"
     r"fluency\s+(?:with|in)|hands[- ]on|skills\s+in\s+one\s+or\s+more|"
     r"background\s+(?:with|in|working\s+with)|comfort(?:able)?\s+(?:with|working)|"
-    r"strong\s+(?:ability|skills|coding)|nice[- ]to[- ]haves?|preferred|bonus\s+if|"
+    r"expect\s+strong|strong\s+(?:ability|skills|coding|\w+\s+fundamentals)|"
+    r"nice[- ]to[- ]haves?|preferred|bonus\s+if|"
     r"exposure\s+to|worked\s+with|or\s+similar|e\.g\.|such\s+as|comparable|"
     r"accreditations?|certifications?)\b",
     re.IGNORECASE,
@@ -348,6 +349,7 @@ def _classify_tech_context(
     - Інакше повертає (mention_type, confidence).
     """
     before_window = text[max(0, start - 115) : start]
+    close_before_window = text[max(0, start - 55) : start]
     after_window = text[end : min(len(text), end + 50)]
     around_window = text[max(0, start - 100) : min(len(text), end + 80)]
 
@@ -360,8 +362,13 @@ def _classify_tech_context(
     if neg_re and neg_re.search(around_window):
         return None
 
-    # 3. Пряме підтвердження внутрішнього стеку (заголовки стеку / прямі формулювання володіння)
-    if STRONG_INTERNAL_STACK_BEFORE_RE.search(before_window) or STRONG_INTERNAL_STACK_AFTER_RE.search(after_window):
+    # 3. Пряме підтвердження внутрішнього стеку (з перевіркою, що поруч немає ближчої вимоги до кандидата)
+    internal_before = STRONG_INTERNAL_STACK_BEFORE_RE.search(before_window)
+    internal_after = STRONG_INTERNAL_STACK_AFTER_RE.search(after_window)
+    if internal_before or internal_after:
+        if internal_before and not STRONG_INTERNAL_STACK_BEFORE_RE.search(close_before_window):
+            if CANDIDATE_SKILL_RE.search(close_before_window):
+                return ("candidate_skill", "medium")
         return ("internal_stack", "high")
 
     # 4. Вимога до кандидата / бажана навичка
