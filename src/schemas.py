@@ -39,15 +39,16 @@ def _pick_sample_job(jobs: Sequence[AnalyzedJob]) -> AnalyzedJob:
     )
 
 
-def _apply_recency_decay(base_confidence: str, age_days: Optional[int]) -> str:
-    """Знижує confidence сигналу, якщо найсвіжіший доказ застарів."""
+def _classify_signal_recency(base_confidence: str, age_days: Optional[int]) -> Tuple[str, str]:
+    """Повертає (final_confidence, signal_status: active | stale | expired)."""
     if age_days is None:
-        return base_confidence
+        return (base_confidence, "active")
     if age_days > 90:
-        return "low"
-    if age_days > 45 and base_confidence == "high":
-        return "medium"
-    return base_confidence
+        return ("low", "expired")
+    if age_days > 45:
+        final_conf = "medium" if base_confidence == "high" else base_confidence
+        return (final_conf, "stale")
+    return (base_confidence, "active")
 
 
 def _compute_hiring_signals(
@@ -58,8 +59,9 @@ def _compute_hiring_signals(
     remote_share_pct: float,
 ) -> Tuple[List[str], List[Dict[str, Any]]]:
     """
-    Повертає (список кодів hiring_signals, список доказових об'єктів signal_evidence).
-    Кожен сигнал підкріплений конкретною вакансією, віком у днях, датою та URL.
+    Повертає (список активних кодів hiring_signals, повний список signal_evidence).
+    Прострочені ('expired', >90 днів) сигнали не потрапляють до hiring_signals,
+    але залишаються у signal_evidence зі статусом 'expired' для прозорості.
     """
     signals: List[str] = []
     evidence: List[Dict[str, Any]] = []
@@ -77,15 +79,22 @@ def _compute_hiring_signals(
         extra_snippet: str = "",
         apply_decay: bool = True,
     ) -> None:
-        signals.append(code)
         sample = _pick_sample_job(matching_jobs)
         age_days: Optional[int] = None
         if sample.posted_dt is not None:
             age_days = max(0, int((now - sample.posted_dt).total_seconds() // 86400))
 
-        final_conf = _apply_recency_decay(confidence, age_days) if apply_decay else confidence
+        if apply_decay:
+            final_conf, status = _classify_signal_recency(confidence, age_days)
+        else:
+            final_conf, status = (confidence, "active")
+
+        if status != "expired":
+            signals.append(code)
+
         item: Dict[str, Any] = {
             "signal": code,
+            "signal_status": status,
             "confidence": final_conf,
             "reason": reason,
             "matching_jobs_count": len(matching_jobs),
@@ -306,12 +315,15 @@ def build_company_record(
 
     tech_stack_details: List[Dict[str, Any]] = []
     confirmed_tech_stack: List[str] = []
+    confirmed_tech_stack_by_category: Dict[str, List[str]] = {}
+
     for tech in detected_tech_stack:
         m = best_mention_by_tech[tech]
         count = tech_freq[tech]
         if m.mention_type == "internal_stack":
             final_conf = "high"
             confirmed_tech_stack.append(tech)
+            confirmed_tech_stack_by_category.setdefault(m.category, []).append(tech)
         elif m.mention_type == "candidate_skill":
             final_conf = "high" if count >= 4 else "medium"
         else:
@@ -401,6 +413,7 @@ def build_company_record(
         "hiring_velocity_tier": velocity_tier,
         "hiring_departments": hiring_departments,
         "confirmed_tech_stack": confirmed_tech_stack,
+        "confirmed_tech_stack_by_category": confirmed_tech_stack_by_category,
         "detected_tech_stack": detected_tech_stack,
         "tech_stack_by_category": tech_by_category,
         "tech_stack_details": tech_stack_details,
