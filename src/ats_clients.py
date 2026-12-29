@@ -3,7 +3,7 @@ import html
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from curl_cffi.requests import AsyncSession
 
@@ -519,6 +519,54 @@ async def _fetch_recruitee(
         return ATSBoardResult("recruitee", slug, board_url, found=False, error=str(exc))
 
 
+def _parse_personio_xml(
+    text: str,
+    slug: str,
+    board_url: str,
+    max_jobs: int,
+) -> Tuple[int, List[RawJob], int]:
+    """Парсить XML-фід Personio. Повертає (total_on_board, raw_jobs, jobs_with_description)."""
+    root = ET.fromstring(text)
+    all_positions = root.findall("position")
+    total_on_board = len(all_positions)
+
+    raw_jobs: List[RawJob] = []
+    with_desc = 0
+    for pos in all_positions[:max_jobs]:
+        jid = (pos.findtext("id") or "").strip()
+        title = (pos.findtext("name") or "").strip()
+        dept = (pos.findtext("department") or "").strip()
+        office = (pos.findtext("office") or "").strip()
+        created = _to_iso_utc(pos.findtext("createdAt"))
+
+        desc_parts: List[str] = []
+        for jd in pos.findall("./jobDescriptions/jobDescription"):
+            jd_name = html.unescape((jd.findtext("name") or "").strip())
+            jd_val = html.unescape((jd.findtext("value") or "").strip())
+            if jd_name:
+                desc_parts.append(f"<h3>{jd_name}</h3>")
+            if jd_val:
+                desc_parts.append(jd_val)
+
+        desc_html = "\n".join(desc_parts)
+        if desc_html.strip():
+            with_desc += 1
+
+        job_url = f"https://{slug}.jobs.personio.de/job/{jid}" if jid else board_url
+        raw_jobs.append(
+            RawJob(
+                job_id=jid,
+                title=title,
+                department_raw=dept,
+                location_raw=office,
+                description_html=desc_html,
+                job_url=job_url,
+                posted_at=created,
+            )
+        )
+    return (total_on_board, raw_jobs, with_desc)
+
+
 async def _fetch_personio(
     session: AsyncSession,
     slug: str,
@@ -526,56 +574,43 @@ async def _fetch_personio(
     max_jobs: int,
 ) -> ATSBoardResult:
     board_url = _build_board_url("personio", slug)
-    api_url = f"https://{slug}.jobs.personio.de/xml"
+    candidate_urls = (
+        f"https://{slug}.jobs.personio.de/xml?language=en",
+        f"https://{slug}.jobs.personio.de/xml",
+    )
+    best_result: Optional[ATSBoardResult] = None
+    best_desc_count = -1
+
     try:
-        resp = await session.get(api_url, timeout=timeout)
-        if resp.status_code != 200:
-            return ATSBoardResult("personio", slug, board_url, found=False)
-        text = resp.text or ""
-        if "<workzag-jobs" not in text:
-            return ATSBoardResult("personio", slug, board_url, found=False)
+        for api_url in candidate_urls:
+            resp = await session.get(api_url, timeout=timeout)
+            if resp.status_code != 200:
+                continue
+            text = resp.text or ""
+            if "<workzag-jobs" not in text:
+                continue
 
-        root = ET.fromstring(text)
-        all_positions = root.findall("position")
-        total_on_board = len(all_positions)
-
-        raw_jobs: List[RawJob] = []
-        for pos in all_positions[:max_jobs]:
-            jid = (pos.findtext("id") or "").strip()
-            title = (pos.findtext("name") or "").strip()
-            dept = (pos.findtext("department") or "").strip()
-            office = (pos.findtext("office") or "").strip()
-            created = _to_iso_utc(pos.findtext("createdAt"))
-
-            desc_parts: List[str] = []
-            for jd in pos.findall("./jobDescriptions/jobDescription"):
-                jd_name = (jd.findtext("name") or "").strip()
-                jd_val = (jd.findtext("value") or "").strip()
-                if jd_name:
-                    desc_parts.append(f"<h3>{jd_name}</h3>")
-                if jd_val:
-                    desc_parts.append(jd_val)
-
-            job_url = f"https://{slug}.jobs.personio.de/job/{jid}" if jid else board_url
-            raw_jobs.append(
-                RawJob(
-                    job_id=jid,
-                    title=title,
-                    department_raw=dept,
-                    location_raw=office,
-                    description_html="\n".join(desc_parts),
-                    job_url=job_url,
-                    posted_at=created,
-                )
+            total_on_board, raw_jobs, with_desc = _parse_personio_xml(
+                text, slug, board_url, max_jobs
             )
-        return ATSBoardResult(
-            "personio",
-            slug,
-            board_url,
-            jobs=raw_jobs,
-            total_jobs_on_board=total_on_board,
-            found=True,
-        )
+            candidate = ATSBoardResult(
+                "personio",
+                slug,
+                board_url,
+                jobs=raw_jobs,
+                total_jobs_on_board=total_on_board,
+                found=True,
+            )
+            if with_desc > best_desc_count:
+                best_result = candidate
+                best_desc_count = with_desc
+            # Якщо англомовний фід уже повернув описи вакансій — другий запит не потрібен
+            if with_desc > 0:
+                break
+
+        if best_result is not None:
+            return best_result
+        return ATSBoardResult("personio", slug, board_url, found=False)
     except Exception as exc:
         return ATSBoardResult("personio", slug, board_url, found=False, error=str(exc))
 
