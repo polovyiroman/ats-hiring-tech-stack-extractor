@@ -82,7 +82,19 @@ STRONG_INTERNAL_STACK_AFTER_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Патерни вимог до кандидата / бажаних навичок
+# Жорсткі вимоги до кандидата (перебивають далекий internal_stack, якщо стоять ПІСЛЯ нього)
+CANDIDATE_HARD_OVERRIDE_RE = re.compile(
+    r"\b(?:experience\s+(?:with|in|using|coding|building|integrating|working|owning)|"
+    r"proficien(?:t|cy)\s+(?:with|in)|familiarity\s+with|knowledge\s+of|"
+    r"fluency\s+(?:with|in)|hands[- ]on|skills\s+in\s+one\s+or\s+more|"
+    r"background\s+(?:with|in|working\s+with)|comfort(?:able)?\s+(?:with|working)|"
+    r"expect\s+strong|strong\s+(?:ability|skills|coding|\w+\s+fundamentals)|"
+    r"nice[- ]to[- ]haves?|preferred|bonus\s+if|"
+    r"exposure\s+to|worked\s+with|accreditations?|certifications?)\b",
+    re.IGNORECASE,
+)
+
+# Повні маркери вимог до кандидата (включно з переліками 'such as', 'e.g.', 'or similar')
 CANDIDATE_SKILL_RE = re.compile(
     r"\b(?:experience\s+(?:with|in|using|coding|building|integrating|working|owning)|"
     r"proficien(?:t|cy)\s+(?:with|in)|familiarity\s+with|knowledge\s+of|"
@@ -104,6 +116,8 @@ PAST_EXPERIENCE_BEFORE_RE = re.compile(
     r"accreditations?|certifications?)\b",
     re.IGNORECASE,
 )
+
+SENTENCE_BREAK_RE = re.compile(r"[.!?]\s+")
 
 MENTION_PRIORITY: Dict[str, int] = {
     "internal_stack": 3,
@@ -348,8 +362,7 @@ def _classify_tech_context(
     - Повертає None для клієнтського шуму та омонімічних абревіатур (напр. SAP clearance).
     - Інакше повертає (mention_type, confidence).
     """
-    before_window = text[max(0, start - 115) : start]
-    close_before_window = text[max(0, start - 55) : start]
+    before_window = text[max(0, start - 130) : start]
     after_window = text[end : min(len(text), end + 50)]
     around_window = text[max(0, start - 100) : min(len(text), end + 80)]
 
@@ -362,13 +375,16 @@ def _classify_tech_context(
     if neg_re and neg_re.search(around_window):
         return None
 
-    # 3. Пряме підтвердження внутрішнього стеку (з перевіркою, що поруч немає ближчої вимоги до кандидата)
-    internal_before = STRONG_INTERNAL_STACK_BEFORE_RE.search(before_window)
-    internal_after = STRONG_INTERNAL_STACK_AFTER_RE.search(after_window)
-    if internal_before or internal_after:
-        if internal_before and not STRONG_INTERNAL_STACK_BEFORE_RE.search(close_before_window):
-            if CANDIDATE_SKILL_RE.search(close_before_window):
-                return ("candidate_skill", "medium")
+    # 3. Пряме підтвердження внутрішнього стеку (беремо найближчий збіг перед технологією)
+    internal_matches = list(STRONG_INTERNAL_STACK_BEFORE_RE.finditer(before_window))
+    if internal_matches:
+        last_internal = internal_matches[-1]
+        between = before_window[last_internal.end() :]
+        # Якщо між 'our stack' і технологією немає кінця речення та нової вимоги до кандидата — це internal_stack
+        if not SENTENCE_BREAK_RE.search(between) and not CANDIDATE_HARD_OVERRIDE_RE.search(between):
+            return ("internal_stack", "high")
+
+    if STRONG_INTERNAL_STACK_AFTER_RE.search(after_window):
         return ("internal_stack", "high")
 
     # 4. Вимога до кандидата / бажана навичка
