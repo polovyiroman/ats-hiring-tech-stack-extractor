@@ -50,25 +50,57 @@ CUSTOMER_NOISE_BEFORE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Патерни прямого внутрішнього використання технології компанією
-INTERNAL_STACK_RE = re.compile(
-    r"\b(?:we\s+use|our\s+(?:tech\s+|technology\s+|data\s+|modern\s+)?stack|"
-    r"our\s+(?:backend|frontend|infrastructure|platform|crm|erp|warehouse|pipeline)|"
-    r"hosted\s+on|built\s+(?:on|with)|running\s+(?:on|in)|deployed\s+on|"
-    r"in\s+the\s+backend|raw\s+data\s+in|data\s+within|pipeline\s+hygiene|"
-    r"keep\s+\w+\s+stages|work\s+across|work\s+with\s+tools\s+like|"
-    r"administer(?:ing)?|maintain(?:ing)?\s+(?:our|the)|own\s+the\s+stack|"
-    r"migrating\s+(?:to|from)|rolling\s+out|integrat(?:e|ing)\s+enterprise\s+systems)\b",
+# Негативний контекст для омонімічних абревіатур (напр. SAP = Special Access Program у defense/clearance)
+TECH_NEGATIVE_CONTEXT: Dict[str, re.Pattern[str]] = {
+    "SAP": re.compile(
+        r"\b(?:sci|ts/sci|clearance|collateral|special\s+access|reinvestigation|classified|top\s+secret)\b",
+        re.IGNORECASE,
+    ),
+}
+
+# Суворі патерни прямого внутрішнього володіння стеком (перевіряються ПЕРЕД згадкою технології)
+STRONG_INTERNAL_STACK_BEFORE_RE = re.compile(
+    r"(?:\bwe\s+use\b|\bour\s+(?:tech\s+|technology\s+|data\s+|modern\s+)?stack\b|"
+    r"\bour\s+stack\s+includes\b|\btechnologies\s+we\s+use\b|"
+    r"\bpart\s+of\s+our\s+(?:tech\s+|technology\s+)?stack\b|"
+    r"\bhosted\s+on\b|\bdeployed\s+on\b|\bin\s+our\s+(?:erp|crm|warehouse|infrastructure)\b|"
+    r"\bmaster\s+data\s+maintenance\s+in\s+our\b|"
+    r"\badminister(?:ing)?\s+(?:the|our)\s+(?:martech|crm|cx|erp|sales|data)\b|"
+    r"\badminister\s+and\s+evolve\s+our\b|\bown\s+and\s+administer\s+the\b|"
+    r"\bown\s+the\s+stack\b|\braw\s+data\s+in\b|\bdata\s+within\b|"
+    r"\bkeep\s+\w+\s+stages\b|\bpipeline\s+hygiene\b|"
+    r"\bwork\s+across\s+(?:the\s+stack\s+in|teams\s+using)\b|"
+    r"\bwork\s+with\s+tools\s+like\b|\bour\s+shared\s+\w+\s+layer\b|"
+    r"\blanguages\s*&\s*frameworks\s*:|\bdata\s*&\s*streaming\s*:|"
+    r"\bcontainer\s*&\s*infrastructure\s*:|\btech\s+stack\s*:)",
+    re.IGNORECASE,
+)
+
+# Вузькі патерни внутрішнього стеку, що стоять безпосередньо ПІСЛЯ згадки технології
+STRONG_INTERNAL_STACK_AFTER_RE = re.compile(
+    r"^(?:[\s,/&a-zA-Z0-9.+-]{0,35})\b(?:in\s+the\s+backend|for\s+employees|stages,\s+next\s+steps)\b",
     re.IGNORECASE,
 )
 
 # Патерни вимог до кандидата / бажаних навичок
 CANDIDATE_SKILL_RE = re.compile(
-    r"\b(?:experience\s+(?:with|in|using|coding|building)|proficien(?:t|cy)\s+(?:with|in)|"
-    r"familiarity\s+with|knowledge\s+of|fluency\s+(?:with|in)|hands[- ]on|"
+    r"\b(?:experience\s+(?:with|in|using|coding|building|integrating|working|owning)|"
+    r"proficien(?:t|cy)\s+(?:with|in)|familiarity\s+with|knowledge\s+of|"
+    r"fluency\s+(?:with|in)|hands[- ]on|skills\s+in\s+one\s+or\s+more|"
     r"background\s+(?:with|in|working\s+with)|comfort(?:able)?\s+(?:with|working)|"
     r"strong\s+(?:ability|skills|coding)|nice[- ]to[- ]haves?|preferred|bonus\s+if|"
-    r"or\s+similar|e\.g\.|such\s+as|comparable)\b",
+    r"exposure\s+to|worked\s+with|or\s+similar|e\.g\.|such\s+as|comparable|"
+    r"accreditations?|certifications?)\b",
+    re.IGNORECASE,
+)
+
+# Патерни минулого досвіду кандидата (відсікають хибні спрацювання MIGRATION_OR_GREENFIELD_PROJECT)
+PAST_EXPERIENCE_BEFORE_RE = re.compile(
+    r"\b(?:experience\s+(?:owning|leading|driving|with|in|building)|"
+    r"proven\s+(?:experience|track\s+record)|demonstrated\s+(?:expertise|experience)|"
+    r"background\s+in|history\s+of|\bled\s+a\b|have\s+led|"
+    r"you'?ve\s+(?:built|led|migrated)|plus\s+if\s+you|bonus\s+if\s+you|"
+    r"accreditations?|certifications?)\b",
     re.IGNORECASE,
 )
 
@@ -304,23 +336,36 @@ def _is_self_brand_tech(tech_name: str, self_tokens: Set[str]) -> bool:
     return False
 
 
-def _classify_tech_context(text: str, start: int, end: int) -> Optional[Tuple[str, str]]:
+def _classify_tech_context(
+    tech_name: str,
+    text: str,
+    start: int,
+    end: int,
+) -> Optional[Tuple[str, str]]:
     """
     Класифікує контекст згадки технології:
-    - Повертає None, якщо це клієнтський/маркетинговий шум (напр. 'trusted by OpenAI, Ramp').
+    - Повертає None для клієнтського шуму та омонімічних абревіатур (напр. SAP clearance).
     - Інакше повертає (mention_type, confidence).
     """
-    before_window = text[max(0, start - 110) : start]
-    around_window = text[max(0, start - 95) : min(len(text), end + 75)]
+    before_window = text[max(0, start - 115) : start]
+    after_window = text[end : min(len(text), end + 50)]
+    around_window = text[max(0, start - 100) : min(len(text), end + 80)]
 
-    # Відсікаємо згадки клієнтів у секції "About Us"
+    # 1. Відсікаємо згадки клієнтів у секції "About Us"
     if CUSTOMER_NOISE_BEFORE_RE.search(before_window):
         return None
 
-    if INTERNAL_STACK_RE.search(around_window):
+    # 2. Відсікаємо специфічні омонімічні хибні спрацювання (напр. SAP clearance)
+    neg_re = TECH_NEGATIVE_CONTEXT.get(tech_name)
+    if neg_re and neg_re.search(around_window):
+        return None
+
+    # 3. Пряме підтвердження внутрішнього стеку (заголовки стеку / прямі формулювання володіння)
+    if STRONG_INTERNAL_STACK_BEFORE_RE.search(before_window) or STRONG_INTERNAL_STACK_AFTER_RE.search(after_window):
         return ("internal_stack", "high")
 
-    if CANDIDATE_SKILL_RE.search(around_window):
+    # 4. Вимога до кандидата / бажана навичка
+    if CANDIDATE_SKILL_RE.search(before_window) or CANDIDATE_SKILL_RE.search(after_window):
         return ("candidate_skill", "medium")
 
     return ("general_mention", "low")
@@ -335,8 +380,8 @@ def extract_technologies(
     domain: str = "",
 ) -> Tuple[List[str], Dict[str, List[str]], Dict[str, TechMention]]:
     """
-    Витягує технології з контекстною класифікацією, відсікаючи клієнтський шум
-    та самозгадки бренду. Для кожної технології обирає найсильнішу згадку в JD.
+    Витягує технології з контекстною класифікацією, відсікаючи клієнтський шум,
+    омонімічні абревіатури та самозгадки бренду.
     """
     combined = f"{title}. {clean_text}".strip()
     if not combined:
@@ -355,7 +400,7 @@ def extract_technologies(
         best_score = -1
 
         for m in pattern.finditer(combined):
-            ctx = _classify_tech_context(combined, m.start(), m.end())
+            ctx = _classify_tech_context(tech_name, combined, m.start(), m.end())
             if ctx is None:
                 continue
             mention_type, confidence = ctx
@@ -371,7 +416,7 @@ def extract_technologies(
                     job_title=title,
                     job_url=job_url,
                 )
-                if score == 3:  # internal_stack — найвищий рівень, далі шукати не потрібно
+                if score == 3:
                     break
 
         if best_mention is not None and tech_name not in mentions:
@@ -380,6 +425,22 @@ def extract_technologies(
             mentions[tech_name] = best_mention
 
     return (found_list, by_category, mentions)
+
+
+def _detect_active_migration_intent(combined_text: str) -> Tuple[bool, str]:
+    """
+    Визначає активний проєкт міграції / впровадження, відсікаючи вимоги
+    щодо минулого досвіду кандидата ('Led a migration...', 'Experience owning 0 to 1...').
+    """
+    for m in INTENT_MIGRATION_RE.finditer(combined_text):
+        before_window = combined_text[max(0, m.start() - 110) : m.start()]
+        after_window = combined_text[m.end() : min(len(combined_text), m.end() + 45)]
+        if PAST_EXPERIENCE_BEFORE_RE.search(before_window):
+            continue
+        if re.search(r"\b(?:accreditations?|certifications?)\b", after_window, re.IGNORECASE):
+            continue
+        return (True, _extract_snippet(combined_text, m.start(), m.end()))
+    return (False, "")
 
 
 def analyze_job(
@@ -408,13 +469,7 @@ def analyze_job(
     sal_min, sal_max, sal_cur, sal_period = extract_salary(raw_job, clean_text)
 
     combined_for_intent = f"{raw_job.title}. {clean_text}"
-    mig_match = INTENT_MIGRATION_RE.search(combined_for_intent)
-    has_migration = mig_match is not None
-    mig_snippet = (
-        _extract_snippet(combined_for_intent, mig_match.start(), mig_match.end())
-        if mig_match
-        else ""
-    )
+    has_migration, mig_snippet = _detect_active_migration_intent(combined_for_intent)
     posted_dt = _parse_iso_datetime(raw_job.posted_at)
 
     return AnalyzedJob(
