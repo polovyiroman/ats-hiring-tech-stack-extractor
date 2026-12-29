@@ -87,6 +87,19 @@ INVALID_SLUGS: Set[str] = {
     "boards",
 }
 
+# Зарезервовані / тестові слова, які не можна сліпо пробінгувати через API (щоб не чіпляти демо-борди ATS)
+GENERIC_PROBE_BLOCKLIST: Set[str] = {
+    "example",
+    "test",
+    "demo",
+    "sample",
+    "localhost",
+    "invalid",
+    "domain",
+    "website",
+    "company",
+}
+
 CAREERS_LINK_RE = re.compile(
     r'href=["\']([^"\']*(?:careers|jobs|join-us|work-with-us|hiring|vacancies|open-roles)[^"\']*)["\']',
     re.IGNORECASE,
@@ -122,12 +135,12 @@ def generate_candidate_slugs(domain: str) -> List[str]:
     """Генерує пріоритетний список слага-кандидатів для прямого API-пробінгу."""
     ext = tldextract.extract(domain)
     base = (ext.domain or "").lower().strip()
-    if not base:
+    if not base or base in GENERIC_PROBE_BLOCKLIST:
         return []
 
     candidates: List[str] = [base]
     no_hyphen = base.replace("-", "")
-    if no_hyphen and no_hyphen not in candidates:
+    if no_hyphen and no_hyphen not in candidates and no_hyphen not in GENERIC_PROBE_BLOCKLIST:
         candidates.append(no_hyphen)
 
     if ext.suffix in {"io", "ai", "app", "hq", "co"} and len(base) <= 12:
@@ -214,12 +227,20 @@ def _extract_ats_from_html(html_text: str) -> List[Tuple[str, str]]:
     return matches
 
 
+def _has_active_jobs(board: ATSBoardResult) -> bool:
+    return board.found and (len(board.jobs) > 0 or board.total_jobs_on_board > 0)
+
+
 async def _probe_direct_apis(
     session: AsyncSession,
     slugs: List[str],
     max_jobs: int,
 ) -> Optional[ATSBoardResult]:
-    """Паралельно перевіряє публічні JSON/XML API 7 ATS для слага-кандидатів."""
+    """
+    Паралельно перевіряє публічні JSON/XML API 7 ATS для слага-кандидатів.
+    Приймає ЛИШЕ борди з активними вакансіями (>0), щоб мертві/порожні акаунти
+    не перехоплювали домени замість реального /careers HTML fallback.
+    """
     if not slugs:
         return None
 
@@ -230,25 +251,25 @@ async def _probe_direct_apis(
     ]
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    valid_boards: List[ATSBoardResult] = [
-        r for r in results if isinstance(r, ATSBoardResult) and r.found
+    active_boards: List[ATSBoardResult] = [
+        r for r in results if isinstance(r, ATSBoardResult) and _has_active_jobs(r)
     ]
 
-    if not valid_boards and len(slugs) > 1:
+    if not active_boards and len(slugs) > 1:
         secondary_tasks = [
             fetch_ats_board(session, provider, s, max_jobs=max_jobs, probe_mode=True)
             for s in slugs[1:]
             for provider in ("greenhouse", "ashby", "lever", "workable")
         ]
         sec_results = await asyncio.gather(*secondary_tasks, return_exceptions=True)
-        valid_boards = [
-            r for r in sec_results if isinstance(r, ATSBoardResult) and r.found
+        active_boards = [
+            r for r in sec_results if isinstance(r, ATSBoardResult) and _has_active_jobs(r)
         ]
 
-    if not valid_boards:
+    if not active_boards:
         return None
 
-    best = max(valid_boards, key=lambda b: len(b.jobs))
+    best = max(active_boards, key=lambda b: max(b.total_jobs_on_board, len(b.jobs)))
 
     if best.provider == "smartrecruiters" and best.jobs:
         best = await fetch_ats_board(
@@ -319,6 +340,7 @@ async def _scan_careers_pages_for_ats(
                 break
 
     seen_pairs: Set[Tuple[str, str]] = set()
+    empty_fallback: Optional[ATSBoardResult] = None
     for provider, slug in discovered_ats:
         key = (provider, slug.lower())
         if key in seen_pairs:
@@ -327,9 +349,12 @@ async def _scan_careers_pages_for_ats(
         board = await fetch_ats_board(session, provider, slug, max_jobs=max_jobs, probe_mode=False)
         if board.found:
             board.discovery_method = "careers_html_fallback"
-            return board
+            if _has_active_jobs(board):
+                return board
+            if empty_fallback is None:
+                empty_fallback = board
 
-    return None
+    return empty_fallback
 
 
 async def discover_and_fetch_ats(
@@ -343,7 +368,7 @@ async def discover_and_fetch_ats(
     """
     Головна точка входу discovery:
     1) Якщо передано прямий ats_url — одразу запитуємо відповідний ATS API.
-    2) Інакше робимо швидкий паралельний API-пробінг по слагах домену.
+    2) Інакше робимо швидкий паралельний API-пробінг по слагах домену (лише активні борди >0 вакансій).
     3) Якщо не знайдено — fallback-сканування /careers та головної сторінки.
     """
     if ats_url:
