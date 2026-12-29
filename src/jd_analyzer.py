@@ -1,7 +1,7 @@
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 from bs4 import BeautifulSoup
 
@@ -214,20 +214,67 @@ def _extract_snippet(text: str, start: int, end: int, radius: int = 55) -> str:
     return snippet
 
 
+def _build_self_brand_tokens(company_name: str, domain: str) -> Set[str]:
+    """Формує набір нормалізованих токенів власного бренду компанії для фільтрації самозгадок."""
+    tokens: Set[str] = set()
+    if company_name:
+        norm_name = re.sub(r"[^a-z0-9]", "", company_name.lower())
+        if len(norm_name) >= 3:
+            tokens.add(norm_name)
+    if domain:
+        clean_dom = domain.lower().split("(")[0].strip()
+        root = clean_dom.split(".")[0]
+        norm_root = re.sub(r"[^a-z0-9]", "", root)
+        if len(norm_root) >= 3:
+            tokens.add(norm_root)
+    return tokens
+
+
+def _is_self_brand_tech(tech_name: str, self_tokens: Set[str]) -> bool:
+    """Повертає True, якщо технологія є власним продуктом/брендом компанії, яку ми скануємо."""
+    if not self_tokens:
+        return False
+
+    norm_full = re.sub(r"[^a-z0-9]", "", tech_name.lower())
+    if norm_full in self_tokens:
+        return True
+
+    # Перевіряємо основні сегменти назви технології (напр. "Shopify Plus" -> "shopify", "Anthropic / Claude" -> "anthropic")
+    parts = re.split(r"[/()]+", tech_name.lower())
+    for part in parts:
+        cleaned_part = re.sub(r"[^a-z0-9\s]", "", part).strip()
+        if not cleaned_part:
+            continue
+        collapsed = cleaned_part.replace(" ", "")
+        if collapsed in self_tokens:
+            return True
+        first_word = cleaned_part.split()[0]
+        if len(first_word) >= 4 and first_word in self_tokens:
+            return True
+
+    return False
+
+
 def extract_technologies(
     title: str,
     clean_text: str,
+    *,
+    company_name: str = "",
+    domain: str = "",
 ) -> Tuple[List[str], Dict[str, List[str]], Dict[str, str]]:
-    """Витягує технології з назви та тексту вакансії разом із цитатою-доказом."""
+    """Витягує технології з назви та тексту вакансії разом із цитатою-доказом (без самозгадок бренду)."""
     combined = f"{title}. {clean_text}".strip()
     if not combined:
         return ([], {}, {})
 
+    self_tokens = _build_self_brand_tokens(company_name, domain)
     found_list: List[str] = []
     by_category: Dict[str, List[str]] = {}
     evidence: Dict[str, str] = {}
 
     for category, tech_name, pattern in COMPILED_TECH_PATTERNS:
+        if _is_self_brand_tech(tech_name, self_tokens):
+            continue
         m = pattern.search(combined)
         if not m:
             continue
@@ -240,7 +287,12 @@ def extract_technologies(
     return (found_list, by_category, evidence)
 
 
-def analyze_job(raw_job: RawJob) -> AnalyzedJob:
+def analyze_job(
+    raw_job: RawJob,
+    *,
+    company_name: str = "",
+    domain: str = "",
+) -> AnalyzedJob:
     """Повний аналіз однієї вакансії."""
     clean_text = clean_html_to_text(raw_job.description_html)
     department = classify_department(raw_job.title, raw_job.department_raw)
@@ -251,7 +303,12 @@ def analyze_job(raw_job: RawJob) -> AnalyzedJob:
         raw_job.title,
         clean_text,
     )
-    tech_list, tech_by_cat, tech_ev = extract_technologies(raw_job.title, clean_text)
+    tech_list, tech_by_cat, tech_ev = extract_technologies(
+        raw_job.title,
+        clean_text,
+        company_name=company_name,
+        domain=domain,
+    )
     sal_min, sal_max, sal_cur, sal_period = extract_salary(raw_job, clean_text)
     has_migration = bool(INTENT_MIGRATION_RE.search(f"{raw_job.title} {clean_text}"))
     posted_dt = _parse_iso_datetime(raw_job.posted_at)
