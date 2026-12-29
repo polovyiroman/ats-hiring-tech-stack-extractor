@@ -43,7 +43,7 @@ RAW_TECH_CATALOG: Dict[str, List[Tuple[str, str, bool]]] = {
     ],
     "martech": [
         ("Marketo", r"\bmarketo\b", False),
-        ("Pardot", r"\bpardot\b|\baccount\s+engagement\b", False),
+        ("Pardot", r"\bpardot\b|\bsalesforce\s+(?:marketing\s+cloud\s+)?account\s+engagement\b", False),
         ("Klaviyo", r"\bklaviyo\b", False),
         ("Braze", r"\bbraze\b", False),
         ("Customer.io", r"\bcustomer\.io\b", False),
@@ -155,7 +155,11 @@ RAW_TECH_CATALOG: Dict[str, List[Tuple[str, str, bool]]] = {
         ("JavaScript", r"\bjavascript\b", False),
         ("React", r"\breact(?:\.js|js)?\b", False),
         ("Next.js", r"\bnext\.js\b|\bnextjs\b", False),
-        ("Vue.js", r"\bvue(?:\.js|js)?\b", False),
+        (
+            "Vue.js",
+            r"\b(?:[Vv]ue\.js|[Vv]uejs)\b|\bVue\b(?=\s*[,/)]|\s+(?:2|3|and|or|router|frontend|framework|developer|engineer))",
+            True,
+        ),
         ("Angular", r"\bangular\b", False),
         ("Node.js", r"\bnode\.js\b|\bnodejs\b", False),
         ("Go", r"\bgolang\b|\bGo\b(?=\s*[,/)]|\s+(?:and|or|microservices|backend|services|developer|engineer))", True),
@@ -358,8 +362,15 @@ WORK_MODE_ONSITE_RE: Pattern[str] = re.compile(
     re.IGNORECASE,
 )
 
-# Тригери наміру купівлі всередині тексту вакансій (migration / greenfield / scaling)
+# Тригери технологічної міграції / greenfield-впровадження (лише технічний та системний контекст)
 INTENT_MIGRATION_RE: Pattern[str] = re.compile(
-    r"\b(?:migrat(?:e|ing|ion)\s+(?:to|from)|implement(?:ing|ation)\s+(?:salesforce|hubspot|snowflake|ga4|sgtm|netsuite|shopify|marketo)|roll(?:ing)?\s+out|from\s+scratch|0\s+to\s+1|greenfield|build\s+(?:our|the)\s+(?:first|new)\s+(?:data|marketing|analytics|revops))\b",
+    r"\b(?:"
+    r"migrat(?:e|ing|ion)\s+(?:to|from|our|legacy|cloud|data|crm|erp|platform|infrastructure|warehouse|stack)"
+    r"|implement(?:ing|ation)\s+(?:of\s+)?(?:a\s+new\s+)?(?:salesforce|hubspot|snowflake|bigquery|databricks|ga4|sgtm|netsuite|workday|shopify|marketo|crm|erp|cdp|data\s+warehouse)"
+    r"|roll(?:ing)?\s+out\s+(?:a\s+new\s+)?(?:crm|erp|platform|tool(?:ing)?|system|stack|salesforce|hubspot|workday|netsuite)"
+    r"|(?:build(?:ing)?|architect(?:ing)?|design(?:ing)?)\s+(?:our|the|a)?\s*(?:new\s+|first\s+)?(?:data|analytics|revops|martech|crm|cloud|ml|ai|software|backend|frontend|engineering)\s+(?:stack|platform|pipeline|infrastructure|warehouse|architecture|system)\s+from\s+scratch"
+    r"|greenfield\s+(?:project|build|implementation|architecture|platform|system|engineering|migration)"
+    r"|0[- ]to[- ]1\s+(?:product|platform|engineering|infrastructure|data|analytics|revops|build)"
+    r")\b",
     re.IGNORECASE,
 )
