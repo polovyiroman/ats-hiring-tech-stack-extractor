@@ -85,6 +85,10 @@ INVALID_SLUGS: Set[str] = {
     "apply",
     "careers",
     "boards",
+    "company",
+    "demo",
+    "test",
+    "example",
 }
 
 # Зарезервовані / тестові слова, які не можна сліпо пробінгувати через API (щоб не чіпляти демо-борди ATS)
