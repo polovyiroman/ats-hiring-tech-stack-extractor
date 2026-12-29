@@ -34,6 +34,7 @@ class ATSBoardResult:
     board_url: str
     company_name: str = ""
     jobs: List[RawJob] = field(default_factory=list)
+    total_jobs_on_board: int = 0
     found: bool = False
     error: Optional[str] = None
 
@@ -111,8 +112,11 @@ async def _fetch_greenhouse(
         if not isinstance(data, dict) or "jobs" not in data:
             return ATSBoardResult("greenhouse", slug, board_url, found=False)
 
+        all_items = data.get("jobs") or []
+        total_on_board = len(all_items)
+
         raw_jobs: List[RawJob] = []
-        for item in (data.get("jobs") or [])[:max_jobs]:
+        for item in all_items[:max_jobs]:
             if not isinstance(item, dict):
                 continue
             depts = [d.get("name", "") for d in (item.get("departments") or []) if isinstance(d, dict) and d.get("name")]
@@ -131,7 +135,14 @@ async def _fetch_greenhouse(
                     posted_at=posted,
                 )
             )
-        return ATSBoardResult("greenhouse", slug, board_url, jobs=raw_jobs, found=True)
+        return ATSBoardResult(
+            "greenhouse",
+            slug,
+            board_url,
+            jobs=raw_jobs,
+            total_jobs_on_board=total_on_board,
+            found=True,
+        )
     except Exception as exc:
         return ATSBoardResult("greenhouse", slug, board_url, found=False, error=str(exc))
 
@@ -152,8 +163,11 @@ async def _fetch_ashby(
         if not isinstance(data, dict) or "jobs" not in data:
             return ATSBoardResult("ashby", slug, board_url, found=False)
 
+        all_items = data.get("jobs") or []
+        total_on_board = len(all_items)
+
         raw_jobs: List[RawJob] = []
-        for item in (data.get("jobs") or [])[:max_jobs]:
+        for item in all_items[:max_jobs]:
             if not isinstance(item, dict):
                 continue
             dept = " / ".join(
@@ -204,7 +218,14 @@ async def _fetch_ashby(
                     raw_compensation_text=comp_text,
                 )
             )
-        return ATSBoardResult("ashby", slug, board_url, jobs=raw_jobs, found=True)
+        return ATSBoardResult(
+            "ashby",
+            slug,
+            board_url,
+            jobs=raw_jobs,
+            total_jobs_on_board=total_on_board,
+            found=True,
+        )
     except Exception as exc:
         return ATSBoardResult("ashby", slug, board_url, found=False, error=str(exc))
 
@@ -225,6 +246,7 @@ async def _fetch_lever(
         if not isinstance(data, list):
             return ATSBoardResult("lever", slug, board_url, found=False)
 
+        total_on_board = len(data)
         raw_jobs: List[RawJob] = []
         for item in data[:max_jobs]:
             if not isinstance(item, dict):
@@ -266,7 +288,14 @@ async def _fetch_lever(
                     salary_period=sal_period,
                 )
             )
-        return ATSBoardResult("lever", slug, board_url, jobs=raw_jobs, found=True)
+        return ATSBoardResult(
+            "lever",
+            slug,
+            board_url,
+            jobs=raw_jobs,
+            total_jobs_on_board=total_on_board,
+            found=True,
+        )
     except Exception as exc:
         return ATSBoardResult("lever", slug, board_url, found=False, error=str(exc))
 
@@ -287,9 +316,12 @@ async def _fetch_workable(
         if not isinstance(data, dict) or "jobs" not in data:
             return ATSBoardResult("workable", slug, board_url, found=False)
 
+        all_items = data.get("jobs") or []
+        total_on_board = len(all_items)
         company_name = (data.get("name") or "").strip()
+
         raw_jobs: List[RawJob] = []
-        for item in (data.get("jobs") or [])[:max_jobs]:
+        for item in all_items[:max_jobs]:
             if not isinstance(item, dict):
                 continue
             loc_parts = [p for p in (item.get("city"), item.get("state"), item.get("country")) if p]
@@ -311,7 +343,15 @@ async def _fetch_workable(
                     posted_at=_to_iso_utc(item.get("published_on")),
                 )
             )
-        return ATSBoardResult("workable", slug, board_url, company_name=company_name, jobs=raw_jobs, found=True)
+        return ATSBoardResult(
+            "workable",
+            slug,
+            board_url,
+            company_name=company_name,
+            jobs=raw_jobs,
+            total_jobs_on_board=total_on_board,
+            found=True,
+        )
     except Exception as exc:
         return ATSBoardResult("workable", slug, board_url, found=False, error=str(exc))
 
@@ -359,14 +399,15 @@ async def _fetch_smartrecruiters(
         if not isinstance(data, dict) or "content" not in data:
             return ATSBoardResult("smartrecruiters", slug, board_url, found=False)
 
-        items = [x for x in (data.get("content") or [])[:max_jobs] if isinstance(x, dict)]
+        content_list = data.get("content") or []
+        total_on_board = int(data.get("totalFound") or len(content_list))
+        items = [x for x in content_list[:max_jobs] if isinstance(x, dict)]
         company_name = ""
         if items:
             company_name = ((items[0].get("company") or {}).get("name") or "").strip()
 
         detail_map: Dict[str, str] = {}
         if fetch_details and items:
-            # Обмежуємо деталізацію до 40 найсвіжіших вакансій, щоб тримати високу швидкість
             detail_sem = asyncio.Semaphore(8)
             detail_items = items[:40]
             detail_texts = await asyncio.gather(
@@ -406,7 +447,15 @@ async def _fetch_smartrecruiters(
                     posted_at=_to_iso_utc(item.get("releasedDate")),
                 )
             )
-        return ATSBoardResult("smartrecruiters", slug, board_url, company_name=company_name, jobs=raw_jobs, found=True)
+        return ATSBoardResult(
+            "smartrecruiters",
+            slug,
+            board_url,
+            company_name=company_name,
+            jobs=raw_jobs,
+            total_jobs_on_board=total_on_board,
+            found=True,
+        )
     except Exception as exc:
         return ATSBoardResult("smartrecruiters", slug, board_url, found=False, error=str(exc))
 
@@ -427,9 +476,11 @@ async def _fetch_recruitee(
         if not isinstance(data, dict) or "offers" not in data:
             return ATSBoardResult("recruitee", slug, board_url, found=False)
 
+        all_offers = data.get("offers") or []
+        total_on_board = len(all_offers)
         raw_jobs: List[RawJob] = []
         company_name = ""
-        for item in (data.get("offers") or [])[:max_jobs]:
+        for item in all_offers[:max_jobs]:
             if not isinstance(item, dict):
                 continue
             if not company_name and item.get("company_name"):
@@ -455,7 +506,15 @@ async def _fetch_recruitee(
                     salary_currency=(item.get("salary_currency") or "").upper() or None,
                 )
             )
-        return ATSBoardResult("recruitee", slug, board_url, company_name=company_name, jobs=raw_jobs, found=True)
+        return ATSBoardResult(
+            "recruitee",
+            slug,
+            board_url,
+            company_name=company_name,
+            jobs=raw_jobs,
+            total_jobs_on_board=total_on_board,
+            found=True,
+        )
     except Exception as exc:
         return ATSBoardResult("recruitee", slug, board_url, found=False, error=str(exc))
 
@@ -477,8 +536,11 @@ async def _fetch_personio(
             return ATSBoardResult("personio", slug, board_url, found=False)
 
         root = ET.fromstring(text)
+        all_positions = root.findall("position")
+        total_on_board = len(all_positions)
+
         raw_jobs: List[RawJob] = []
-        for pos in root.findall("position")[:max_jobs]:
+        for pos in all_positions[:max_jobs]:
             jid = (pos.findtext("id") or "").strip()
             title = (pos.findtext("name") or "").strip()
             dept = (pos.findtext("department") or "").strip()
@@ -506,7 +568,14 @@ async def _fetch_personio(
                     posted_at=created,
                 )
             )
-        return ATSBoardResult("personio", slug, board_url, jobs=raw_jobs, found=True)
+        return ATSBoardResult(
+            "personio",
+            slug,
+            board_url,
+            jobs=raw_jobs,
+            total_jobs_on_board=total_on_board,
+            found=True,
+        )
     except Exception as exc:
         return ATSBoardResult("personio", slug, board_url, found=False, error=str(exc))
 
