@@ -207,7 +207,7 @@ async def _process_target(
             "discovery_method": board.discovery_method,
             "jobs": max(board.total_jobs_on_board, len(all_analyzed)),
             "techs": all_techs,
-            "billable": True,
+            "billable": len(all_analyzed) > 0,
         },
     )
 
