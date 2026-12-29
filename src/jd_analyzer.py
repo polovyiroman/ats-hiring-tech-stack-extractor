@@ -17,7 +17,6 @@ from .config import (
 )
 
 # Regex для парсингу зарплатних вилок у тексті вакансій
-# Приклади: "$140,000 - $180,000", "$120k–$150k", "€70,000 - €90,000", "£65k - £85k", "USD 150,000 - 190,000"
 SALARY_RANGE_RE = re.compile(
     r"(?P<cur>\$|€|£|\bUSD\b|\bEUR\b|\bGBP\b|\bCAD\b|\bAUD\b)\s*"
     r"(?P<min>\d{2,3}(?:,\d{3})+|\d{2,3}(?:\.\d+)?\s?[kK])\s*"
@@ -39,6 +38,57 @@ CURRENCY_SYMBOL_MAP: Dict[str, str] = {
     "AUD": "AUD",
 }
 
+# Патерни клієнтського / маркетингового шуму ("trusted by OpenAI, Ramp...", "customers like Figma...")
+CUSTOMER_NOISE_BEFORE_RE = re.compile(
+    r"(?:trusted\s+by|loved\s+by|used\s+by|chosen\s+by|adopted\s+by|backed\s+by|powering|"
+    r"customers?\s+(?:include|like|such\s+as)|clients?\s+(?:include|like|such\s+as)|"
+    r"companies\s*(?:\(\s*including|like|such\s+as|including)|"
+    r"organizations?\s+(?:like|such\s+as|including)|"
+    r"platforms?\s+(?:already\s+)?using\s+\w+\s+include|"
+    r"the\s+likes\s+of|largest\s+\w+\s+providers?\s+in\s+[^.]{0,40}including|"
+    r"choice\s+for\s+more\s+than\s+[\d,]+\s+companies)",
+    re.IGNORECASE,
+)
+
+# Патерни прямого внутрішнього використання технології компанією
+INTERNAL_STACK_RE = re.compile(
+    r"\b(?:we\s+use|our\s+(?:tech\s+|technology\s+|data\s+|modern\s+)?stack|"
+    r"our\s+(?:backend|frontend|infrastructure|platform|crm|erp|warehouse|pipeline)|"
+    r"hosted\s+on|built\s+(?:on|with)|running\s+(?:on|in)|deployed\s+on|"
+    r"in\s+the\s+backend|raw\s+data\s+in|data\s+within|pipeline\s+hygiene|"
+    r"keep\s+\w+\s+stages|work\s+across|work\s+with\s+tools\s+like|"
+    r"administer(?:ing)?|maintain(?:ing)?\s+(?:our|the)|own\s+the\s+stack|"
+    r"migrating\s+(?:to|from)|rolling\s+out|integrat(?:e|ing)\s+enterprise\s+systems)\b",
+    re.IGNORECASE,
+)
+
+# Патерни вимог до кандидата / бажаних навичок
+CANDIDATE_SKILL_RE = re.compile(
+    r"\b(?:experience\s+(?:with|in|using|coding|building)|proficien(?:t|cy)\s+(?:with|in)|"
+    r"familiarity\s+with|knowledge\s+of|fluency\s+(?:with|in)|hands[- ]on|"
+    r"background\s+(?:with|in|working\s+with)|comfort(?:able)?\s+(?:with|working)|"
+    r"strong\s+(?:ability|skills|coding)|nice[- ]to[- ]haves?|preferred|bonus\s+if|"
+    r"or\s+similar|e\.g\.|such\s+as|comparable)\b",
+    re.IGNORECASE,
+)
+
+MENTION_PRIORITY: Dict[str, int] = {
+    "internal_stack": 3,
+    "candidate_skill": 2,
+    "general_mention": 1,
+}
+
+
+@dataclass
+class TechMention:
+    tech: str
+    category: str
+    mention_type: str  # internal_stack | candidate_skill | general_mention
+    confidence: str    # high | medium | low
+    snippet: str
+    job_title: str
+    job_url: str
+
 
 @dataclass
 class AnalyzedJob:
@@ -49,12 +99,13 @@ class AnalyzedJob:
     work_mode: str
     mentioned_technologies: List[str] = field(default_factory=list)
     tech_by_category: Dict[str, List[str]] = field(default_factory=dict)
-    tech_evidence: Dict[str, str] = field(default_factory=dict)
+    tech_mentions: Dict[str, TechMention] = field(default_factory=dict)
     salary_min: Optional[float] = None
     salary_max: Optional[float] = None
     salary_currency: Optional[str] = None
     salary_period: Optional[str] = None
     has_migration_intent: bool = False
+    migration_evidence_snippet: str = ""
     posted_dt: Optional[datetime] = None
 
 
@@ -136,7 +187,6 @@ def classify_work_mode(
     if WORK_MODE_ONSITE_RE.search(meta_text):
         return "On-site"
 
-    # Перевіряємо початок тексту опису вакансії
     snippet = clean_text[:1500]
     if WORK_MODE_HYBRID_RE.search(snippet):
         return "Hybrid"
@@ -203,7 +253,7 @@ def extract_salary(
     return (None, None, None, None)
 
 
-def _extract_snippet(text: str, start: int, end: int, radius: int = 55) -> str:
+def _extract_snippet(text: str, start: int, end: int, radius: int = 65) -> str:
     left = max(0, start - radius)
     right = min(len(text), end + radius)
     snippet = text[left:right].strip()
@@ -239,7 +289,6 @@ def _is_self_brand_tech(tech_name: str, self_tokens: Set[str]) -> bool:
     if norm_full in self_tokens:
         return True
 
-    # Перевіряємо основні сегменти назви технології (напр. "Shopify Plus" -> "shopify", "Anthropic / Claude" -> "anthropic")
     parts = re.split(r"[/()]+", tech_name.lower())
     for part in parts:
         cleaned_part = re.sub(r"[^a-z0-9\s]", "", part).strip()
@@ -255,14 +304,40 @@ def _is_self_brand_tech(tech_name: str, self_tokens: Set[str]) -> bool:
     return False
 
 
+def _classify_tech_context(text: str, start: int, end: int) -> Optional[Tuple[str, str]]:
+    """
+    Класифікує контекст згадки технології:
+    - Повертає None, якщо це клієнтський/маркетинговий шум (напр. 'trusted by OpenAI, Ramp').
+    - Інакше повертає (mention_type, confidence).
+    """
+    before_window = text[max(0, start - 110) : start]
+    around_window = text[max(0, start - 95) : min(len(text), end + 75)]
+
+    # Відсікаємо згадки клієнтів у секції "About Us"
+    if CUSTOMER_NOISE_BEFORE_RE.search(before_window):
+        return None
+
+    if INTERNAL_STACK_RE.search(around_window):
+        return ("internal_stack", "high")
+
+    if CANDIDATE_SKILL_RE.search(around_window):
+        return ("candidate_skill", "medium")
+
+    return ("general_mention", "low")
+
+
 def extract_technologies(
     title: str,
     clean_text: str,
+    job_url: str,
     *,
     company_name: str = "",
     domain: str = "",
-) -> Tuple[List[str], Dict[str, List[str]], Dict[str, str]]:
-    """Витягує технології з назви та тексту вакансії разом із цитатою-доказом (без самозгадок бренду)."""
+) -> Tuple[List[str], Dict[str, List[str]], Dict[str, TechMention]]:
+    """
+    Витягує технології з контекстною класифікацією, відсікаючи клієнтський шум
+    та самозгадки бренду. Для кожної технології обирає найсильнішу згадку в JD.
+    """
     combined = f"{title}. {clean_text}".strip()
     if not combined:
         return ([], {}, {})
@@ -270,21 +345,41 @@ def extract_technologies(
     self_tokens = _build_self_brand_tokens(company_name, domain)
     found_list: List[str] = []
     by_category: Dict[str, List[str]] = {}
-    evidence: Dict[str, str] = {}
+    mentions: Dict[str, TechMention] = {}
 
     for category, tech_name, pattern in COMPILED_TECH_PATTERNS:
         if _is_self_brand_tech(tech_name, self_tokens):
             continue
-        m = pattern.search(combined)
-        if not m:
-            continue
-        if tech_name not in evidence:
+
+        best_mention: Optional[TechMention] = None
+        best_score = -1
+
+        for m in pattern.finditer(combined):
+            ctx = _classify_tech_context(combined, m.start(), m.end())
+            if ctx is None:
+                continue
+            mention_type, confidence = ctx
+            score = MENTION_PRIORITY[mention_type]
+            if score > best_score:
+                best_score = score
+                best_mention = TechMention(
+                    tech=tech_name,
+                    category=category,
+                    mention_type=mention_type,
+                    confidence=confidence,
+                    snippet=_extract_snippet(combined, m.start(), m.end()),
+                    job_title=title,
+                    job_url=job_url,
+                )
+                if score == 3:  # internal_stack — найвищий рівень, далі шукати не потрібно
+                    break
+
+        if best_mention is not None and tech_name not in mentions:
             found_list.append(tech_name)
             by_category.setdefault(category, []).append(tech_name)
-            snippet = _extract_snippet(combined, m.start(), m.end())
-            evidence[tech_name] = f'{tech_name} [in "{title}": "{snippet}"]'
+            mentions[tech_name] = best_mention
 
-    return (found_list, by_category, evidence)
+    return (found_list, by_category, mentions)
 
 
 def analyze_job(
@@ -303,14 +398,23 @@ def analyze_job(
         raw_job.title,
         clean_text,
     )
-    tech_list, tech_by_cat, tech_ev = extract_technologies(
+    tech_list, tech_by_cat, tech_mentions = extract_technologies(
         raw_job.title,
         clean_text,
+        raw_job.job_url,
         company_name=company_name,
         domain=domain,
     )
     sal_min, sal_max, sal_cur, sal_period = extract_salary(raw_job, clean_text)
-    has_migration = bool(INTENT_MIGRATION_RE.search(f"{raw_job.title} {clean_text}"))
+
+    combined_for_intent = f"{raw_job.title}. {clean_text}"
+    mig_match = INTENT_MIGRATION_RE.search(combined_for_intent)
+    has_migration = mig_match is not None
+    mig_snippet = (
+        _extract_snippet(combined_for_intent, mig_match.start(), mig_match.end())
+        if mig_match
+        else ""
+    )
     posted_dt = _parse_iso_datetime(raw_job.posted_at)
 
     return AnalyzedJob(
@@ -321,11 +425,12 @@ def analyze_job(
         work_mode=work_mode,
         mentioned_technologies=tech_list,
         tech_by_category=tech_by_cat,
-        tech_evidence=tech_ev,
+        tech_mentions=tech_mentions,
         salary_min=sal_min,
         salary_max=sal_max,
         salary_currency=sal_cur,
         salary_period=sal_period,
         has_migration_intent=has_migration,
+        migration_evidence_snippet=mig_snippet,
         posted_dt=posted_dt,
     )
