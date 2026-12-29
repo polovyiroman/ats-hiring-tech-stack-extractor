@@ -14,17 +14,21 @@ def _utc_now_iso() -> str:
     return _utc_now().isoformat().replace("+00:00", "Z")
 
 
-def _compute_hiring_velocity_tier(open_jobs_total: int, jobs_14d: int) -> str:
+def _compute_hiring_velocity_tier(
+    open_jobs_total: int,
+    jobs_14d: int,
+    velocity_14d_pct: float,
+) -> str:
     """
-    Прозора методика hiring_velocity_tier:
+    Прозора методика hiring_velocity_tier (поєднує абсолютний темп і відносну швидкість):
     - None: 0 відкритих вакансій
-    - Aggressive: >= 10 нових вакансій за 14 днів АБО (>= 50 відкритих І >= 5 нових за 14 днів)
-    - Active: >= 3 нових за 14 днів АБО >= 10 відкритих вакансій
-    - Selective: 1..9 відкритих вакансій та < 3 нових за 14 днів
+    - Aggressive: >= 10 нових за 14д АБО (>= 5 нових за 14д І (velocity >= 20% АБО >= 50 відкритих))
+    - Active: >= 3 нових за 14д АБО >= 10 відкритих вакансій
+    - Selective: 1..9 відкритих вакансій та < 3 нових за 14д
     """
     if open_jobs_total <= 0:
         return "None"
-    if jobs_14d >= 10 or (open_jobs_total >= 50 and jobs_14d >= 5):
+    if jobs_14d >= 10 or (jobs_14d >= 5 and (velocity_14d_pct >= 20.0 or open_jobs_total >= 50)):
         return "Aggressive"
     if jobs_14d >= 3 or open_jobs_total >= 10:
         return "Active"
@@ -55,6 +59,7 @@ def _compute_hiring_signals(
     analyzed_jobs: Sequence[AnalyzedJob],
     open_jobs_total: int,
     jobs_14d: int,
+    velocity_14d_pct: float,
     velocity_tier: str,
     remote_share_pct: float,
 ) -> Tuple[List[str], List[Dict[str, Any]]]:
@@ -199,7 +204,7 @@ def _compute_hiring_signals(
         add_signal(
             "AGGRESSIVE_EXPANSION",
             "high",
-            f"{open_jobs_total} open roles on ATS board ({jobs_14d} posted in last 14 days)",
+            f"{open_jobs_total} open roles on ATS board ({jobs_14d} posted in last 14 days, {velocity_14d_pct}%)",
             analyzed_jobs,
             apply_decay=False,
         )
@@ -282,7 +287,10 @@ def build_company_record(
     )
     jobs_matched_filters = len(matched_jobs)
     jobs_14d = sum(1 for j in all_analyzed_jobs if is_posted_within_days(j.posted_dt, 14))
-    velocity_tier = _compute_hiring_velocity_tier(open_jobs_total, jobs_14d)
+    velocity_14d_pct = (
+        round((jobs_14d / jobs_analyzed) * 100.0, 1) if jobs_analyzed > 0 else 0.0
+    )
+    velocity_tier = _compute_hiring_velocity_tier(open_jobs_total, jobs_14d, velocity_14d_pct)
 
     dept_counts = Counter(j.department for j in matched_jobs)
     hiring_departments = dict(dept_counts.most_common())
@@ -373,6 +381,7 @@ def build_company_record(
         matched_jobs,
         open_jobs_total,
         jobs_14d,
+        velocity_14d_pct,
         velocity_tier,
         remote_share_pct,
     )
@@ -410,6 +419,7 @@ def build_company_record(
         "jobs_coverage_pct": jobs_coverage_pct,
         "jobs_matched_filters": jobs_matched_filters,
         "jobs_posted_last_14d": jobs_14d,
+        "hiring_velocity_14d_pct": velocity_14d_pct,
         "hiring_velocity_tier": velocity_tier,
         "hiring_departments": hiring_departments,
         "confirmed_tech_stack": confirmed_tech_stack,
