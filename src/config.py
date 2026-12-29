@@ -28,7 +28,7 @@ SUPPORTED_ATS_PROVIDERS: Tuple[str, ...] = (
 )
 
 # Каталог технологій: категорія -> (канонічна назва, regex-патерн, case_sensitive)
-# Використовуємо точні межі слів, щоб уникнути хибних спрацювань на коротких назвах.
+# Використовуємо точні межі слів і контекст, щоб уникнути хибних спрацювань.
 RAW_TECH_CATALOG: Dict[str, List[Tuple[str, str, bool]]] = {
     "crm": [
         ("Salesforce", r"\bsalesforce(?:\s+crm)?\b", False),
@@ -80,9 +80,15 @@ RAW_TECH_CATALOG: Dict[str, List[Tuple[str, str, bool]]] = {
     ],
     "analytics_and_tracking": [
         ("Google Analytics 4", r"\bga4\b|\bgoogle\s+analytics(?:\s*4)?\b", False),
-        ("Google Tag Manager", r"\bgtm\b|\bgoogle\s+tag\s+manager\b", False),
+        (
+            "Google Tag Manager",
+            r"\bgoogle\s+tag\s+manager\b"
+            r"|\bgtm\b(?=\s*(?:container|tags?|tracking|datalayer|pixels?|setup|implementation))"
+            r"|(?:ga4|google\s+analytics|datalayer|tag\s+management)[\s,/&-]{1,12}\bgtm\b",
+            False,
+        ),
         ("Server-Side GTM", r"\bsgtm\b|\bserver[- ]side\s+(?:gtm|tagging|tracking)\b", False),
-        ("Segment", r"\btwillio\s+segment\b|\bsegment\s+(?:cdp|events?|tracking|analytics)\b|\bsegment\.io\b", False),
+        ("Segment", r"\btwillio\s+segment\b|\btwilio\s+segment\b|\bsegment\s+(?:cdp|events?|tracking|analytics)\b|\bsegment\.io\b", False),
         ("RudderStack", r"\brudderstack\b", False),
         ("mParticle", r"\bmparticle\b", False),
         ("Amplitude", r"\bamplitude\b", False),
@@ -194,7 +200,7 @@ RAW_TECH_CATALOG: Dict[str, List[Tuple[str, str, bool]]] = {
     "finance_and_erp": [
         ("NetSuite", r"\bnetsuite\b", False),
         ("SAP", r"\bSAP\b", True),
-        ("Workday", r"\bworkday\b", False),
+        ("Workday", r"\bWorkday\b", True),
         ("QuickBooks", r"\bquickbooks\b", False),
         ("Xero", r"\bxero\b", False),
         ("Anaplan", r"\banaplan\b", False),
@@ -226,12 +232,12 @@ COMPILED_TECH_PATTERNS: List[Tuple[str, str, Pattern[str]]] = [
     for tech_name, pattern, case_sensitive in items
 ]
 
-# Класифікатор відділів (порядок важливий: специфічніші відділи йдуть першими)
+# Класифікатор відділів (порядок критично важливий: вужчі й точніші ролі йдуть першими)
 DEPARTMENT_RULES: List[Tuple[str, Pattern[str]]] = [
     (
         "RevOps",
         re.compile(
-            r"\b(?:revops|revenue\s+operations?|sales\s+operations?|marketing\s+operations?|gtm\s+operations?|crm\s+(?:admin|manager|specialist)|salesforce\s+admin)\b",
+            r"\b(?:revops|revenue\s+operations?|sales\s+operations?|marketing\s+operations?|gtm\s+operations?|deal\s+desk|crm\s+(?:admin|manager|specialist)|salesforce\s+admin)\b",
             re.IGNORECASE,
         ),
     ),
@@ -245,7 +251,7 @@ DEPARTMENT_RULES: List[Tuple[str, Pattern[str]]] = [
     (
         "Marketing",
         re.compile(
-            r"\b(?:marketing|growth|demand\s+gen|performance\s+marketing|paid\s+(?:media|social|search|acquisition)|\bseo\b|\bsem\b|\bppc\b|content\s+(?:marketing|strategist|writer)|brand\s+(?:manager|marketing)|communications|\bpr\b|social\s+media|product\s+marketing|lifecycle|email\s+marketing|\bcmo\b)\b",
+            r"\b(?:marketing|demand\s+gen|performance\s+marketing|paid\s+(?:media|social|search|acquisition|growth)|organic\s+growth|\bseo\b|\bsem\b|\bppc\b|content\s+(?:marketing|strategist|writer)|brand\s+(?:manager|marketing)|communications|\bpr\b|social\s+media|product\s+marketing|lifecycle|email\s+marketing|\bcmo\b|growth\s+(?:marketing|marketer|manager|lead|head|director|vp|strategy|strategist))\b",
             re.IGNORECASE,
         ),
     ),
@@ -253,27 +259,6 @@ DEPARTMENT_RULES: List[Tuple[str, Pattern[str]]] = [
         "Sales / GTM",
         re.compile(
             r"\b(?:sales|account\s+executive|\bae\b|business\s+development|\bbdr\b|\bsdr\b|gtm|go[- ]to[- ]market|partnerships|alliances|enterprise\s+account|solutions?\s+(?:engineer|consultant|architect)|pre[- ]sales|\bcro\b)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "Customer Success",
-        re.compile(
-            r"\b(?:customer\s+(?:success|support|experience|onboarding)|technical\s+support|support\s+engineer|implementation\s+(?:manager|specialist)|account\s+manager|client\s+services)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "Security & IT",
-        re.compile(
-            r"\b(?:security|infosec|appsec|secops|\bciso\b|it\s+(?:support|administrator|manager|engineer)|helpdesk|systems?\s+administrator|compliance\s+engineer|grc)\b",
-            re.IGNORECASE,
-        ),
-    ),
-    (
-        "Engineering",
-        re.compile(
-            r"\b(?:engineer(?:ing)?|developer|programmer|software|frontend|front[- ]end|backend|back[- ]end|full[- ]?stack|devops|\bsre\b|site\s+reliability|infrastructure|platform|mobile|ios|android|\bqa\b|quality\s+assurance|sdet|architect|embedded|firmware|\bcto\b)\b",
             re.IGNORECASE,
         ),
     ),
@@ -292,6 +277,27 @@ DEPARTMENT_RULES: List[Tuple[str, Pattern[str]]] = [
         ),
     ),
     (
+        "Customer Success",
+        re.compile(
+            r"\b(?:customer\s+(?:success|support|experience|onboarding|activation)|technical\s+support|support\s+engineer|implementation\s+(?:manager|specialist)|account\s+manager|client\s+services)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Security & IT",
+        re.compile(
+            r"\b(?:security|infosec|appsec|secops|\bciso\b|it\s+(?:support|administrator|manager|engineer)|helpdesk|systems?\s+administrator|compliance\s+engineer|grc)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Engineering",
+        re.compile(
+            r"\b(?:engineer(?:ing)?|developer|programmer|software|frontend|front[- ]end|backend|back[- ]end|full[- ]?stack|devops|\bsre\b|site\s+reliability|infrastructure|platform|mobile|ios|android|\bqa\b|quality\s+assurance|sdet|architect|embedded|firmware|\bcto\b)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
         "Finance & Legal",
         re.compile(
             r"\b(?:finance|financial|accounting|accountant|controller|fp&a|payroll|tax|audit|treasury|legal|counsel|attorney|paralegal|privacy|dpo|procurement|\bcfo\b)\b",
@@ -301,7 +307,7 @@ DEPARTMENT_RULES: List[Tuple[str, Pattern[str]]] = [
     (
         "HR & People",
         re.compile(
-            r"\b(?:people|human\s+resources|\bhr\b|recruiter|recruiting|talent\s+acquisition|sourcer|compensation|benefits|learning\s+&\s+development|\bchro\b|workplace)\b",
+            r"\b(?:people|human\s+resources|\bhr\b|hris|recruiter|recruiting|talent\s+acquisition|sourcer|compensation|benefits|learning\s+&\s+development|\bchro\b|workplace)\b",
             re.IGNORECASE,
         ),
     ),
@@ -323,7 +329,7 @@ SENIORITY_RULES: List[Tuple[str, Pattern[str]]] = [
     ("Lead / Staff / Principal", re.compile(r"\b(?:principal|staff|distinguished|architect|team\s+lead|tech\s+lead|lead)\b", re.IGNORECASE)),
     ("Manager", re.compile(r"\b(?:manager|managing)\b", re.IGNORECASE)),
     ("Senior", re.compile(r"\b(?:senior|sr\.?|iii|iv|level\s*[45])\b", re.IGNORECASE)),
-    ("Junior / Intern", re.compile(r"\b(?:junior|jr\.?|intern(?:ship)?|graduate|entry[- ]level|apprentice|trainee)\b", re.IGNORECASE)),
+    ("Junior / Intern", re.compile(r"\b(?:junior|jr\.?|intern(?:ship)?|graduate|new\s+grad|entry[- ]level|apprentice|trainee)\b", re.IGNORECASE)),
 ]
 
 # Формат роботи
