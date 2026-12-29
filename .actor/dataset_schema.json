@@ -1,0 +1,165 @@
+{
+    "actorSpecification": 1,
+    "fields": {},
+    "views": {
+        "overview": {
+            "title": "Company Hiring Overview",
+            "transformation": {
+                "fields": [
+                    "domain",
+                    "company_name",
+                    "scan_status",
+                    "ats_provider",
+                    "open_jobs_total",
+                    "jobs_posted_last_14d",
+                    "hiring_velocity_tier",
+                    "detected_tech_stack",
+                    "buying_intent_signals",
+                    "salary_min_usd",
+                    "salary_max_usd",
+                    "remote_jobs_share_pct",
+                    "ats_board_url"
+                ]
+            },
+            "display": {
+                "component": "table",
+                "properties": {
+                    "domain": {
+                        "label": "Domain",
+                        "format": "text"
+                    },
+                    "company_name": {
+                        "label": "Company",
+                        "format": "text"
+                    },
+                    "scan_status": {
+                        "label": "Status",
+                        "format": "text"
+                    },
+                    "ats_provider": {
+                        "label": "ATS",
+                        "format": "text"
+                    },
+                    "open_jobs_total": {
+                        "label": "Open Jobs",
+                        "format": "number"
+                    },
+                    "jobs_posted_last_14d": {
+                        "label": "New (14d)",
+                        "format": "number"
+                    },
+                    "hiring_velocity_tier": {
+                        "label": "Velocity",
+                        "format": "text"
+                    },
+                    "detected_tech_stack": {
+                        "label": "Detected Tech Stack",
+                        "format": "array"
+                    },
+                    "buying_intent_signals": {
+                        "label": "Buying Intent Signals",
+                        "format": "array"
+                    },
+                    "salary_min_usd": {
+                        "label": "Min Salary ($)",
+                        "format": "number"
+                    },
+                    "salary_max_usd": {
+                        "label": "Max Salary ($)",
+                        "format": "number"
+                    },
+                    "remote_jobs_share_pct": {
+                        "label": "Remote %",
+                        "format": "number"
+                    },
+                    "ats_board_url": {
+                        "label": "ATS Board",
+                        "format": "link"
+                    }
+                }
+            }
+        },
+        "jobs": {
+            "title": "Job Postings View",
+            "transformation": {
+                "fields": [
+                    "domain",
+                    "company_name",
+                    "ats_provider",
+                    "job_title",
+                    "department",
+                    "seniority_level",
+                    "work_mode",
+                    "location",
+                    "salary_min",
+                    "salary_max",
+                    "salary_currency",
+                    "mentioned_technologies",
+                    "posted_at",
+                    "job_url"
+                ]
+            },
+            "display": {
+                "component": "table",
+                "properties": {
+                    "domain": {
+                        "label": "Domain",
+                        "format": "text"
+                    },
+                    "company_name": {
+                        "label": "Company",
+                        "format": "text"
+                    },
+                    "ats_provider": {
+                        "label": "ATS",
+                        "format": "text"
+                    },
+                    "job_title": {
+                        "label": "Job Title",
+                        "format": "text"
+                    },
+                    "department": {
+                        "label": "Department",
+                        "format": "text"
+                    },
+                    "seniority_level": {
+                        "label": "Seniority",
+                        "format": "text"
+                    },
+                    "work_mode": {
+                        "label": "Work Mode",
+                        "format": "text"
+                    },
+                    "location": {
+                        "label": "Location",
+                        "format": "text"
+                    },
+                    "salary_min": {
+                        "label": "Salary Min",
+                        "format": "number"
+                    },
+                    "salary_max": {
+                        "label": "Salary Max",
+                        "format": "number"
+                    },
+                    "salary_currency": {
+                        "label": "Currency",
+                        "format": "text"
+                    },
+                    "mentioned_technologies": {
+                        "label": "Tech Stack",
+                        "format": "array"
+                    },
+                    "posted_at": {
+                        "label": "Posted At",
+                        "format": "date"
+                    },
+                    "job_url": {
+                        "label": "Job URL",
+                        "format": "link"
+                    }
+                }
+            }
+        }
+    }
+}
