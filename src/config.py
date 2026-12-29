@@ -2,9 +2,9 @@ import re
 from typing import Dict, List, Pattern, Tuple
 
 # Таймаути та базові налаштування HTTP
-DEFAULT_HTTP_TIMEOUT: float = 8.0
-ATS_PROBE_TIMEOUT: float = 4.5
-CAREERS_PAGE_TIMEOUT: float = 7.0
+DEFAULT_HTTP_TIMEOUT: float = 10.0
+ATS_PROBE_TIMEOUT: float = 8.0
+CAREERS_PAGE_TIMEOUT: float = 8.0
 MAX_CAREERS_PAGES_TO_CHECK: int = 4
 
 CAREERS_CANDIDATE_PATHS: Tuple[str, ...] = (
