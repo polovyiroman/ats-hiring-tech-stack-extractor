@@ -1,5 +1,6 @@
 import asyncio
 import re
+from datetime import datetime, timezone
 from typing import List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urljoin, urlparse
 
@@ -89,6 +90,27 @@ INVALID_SLUGS: Set[str] = {
     "demo",
     "test",
     "example",
+    "about",
+    "pricing",
+    "features",
+    "contact",
+    "blog",
+    "customers",
+    "product",
+    "products",
+    "solutions",
+    "resources",
+    "integrations",
+    "security",
+    "privacy",
+    "terms",
+    "support",
+    "help",
+    "docs",
+    "partners",
+    "press",
+    "news",
+    "events",
 }
 
 # Зарезервовані / тестові слова, які не можна сліпо пробінгувати через API (щоб не чіпляти демо-борди ATS)
@@ -231,8 +253,39 @@ def _extract_ats_from_html(html_text: str) -> List[Tuple[str, str]]:
     return matches
 
 
-def _has_active_jobs(board: ATSBoardResult) -> bool:
-    return board.found and (len(board.jobs) > 0 or board.total_jobs_on_board > 0)
+def _is_board_stale(board: ATSBoardResult, max_age_days: int = 365) -> bool:
+    """
+    Перевіряє, чи є борд покинутим архівом (усі вакансії з датами старші за max_age_days).
+    Захищає direct_api_probe від мертвих акаунтів 2018–2020 років.
+    """
+    if not board.jobs:
+        return False
+
+    now = datetime.now(timezone.utc)
+    newest_dt: Optional[datetime] = None
+    for job in board.jobs:
+        if not job.posted_at:
+            continue
+        try:
+            dt = datetime.fromisoformat(job.posted_at.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            if newest_dt is None or dt > newest_dt:
+                newest_dt = dt
+        except ValueError:
+            continue
+
+    if newest_dt is None:
+        return False
+    return (now - newest_dt).days > max_age_days
+
+
+def _has_active_jobs(board: ATSBoardResult, *, require_recent: bool = False) -> bool:
+    if not (board.found and (len(board.jobs) > 0 or board.total_jobs_on_board > 0)):
+        return False
+    if require_recent and _is_board_stale(board, max_age_days=365):
+        return False
+    return True
 
 
 async def _probe_direct_apis(
@@ -242,8 +295,8 @@ async def _probe_direct_apis(
 ) -> Optional[ATSBoardResult]:
     """
     Паралельно перевіряє публічні JSON/XML API 7 ATS для слага-кандидатів.
-    Приймає ЛИШЕ борди з активними вакансіями (>0), щоб мертві/порожні акаунти
-    не перехоплювали домени замість реального /careers HTML fallback.
+    Приймає ЛИШЕ живі борди з активними свіжими вакансіями (>0 і не архівні >365 днів),
+    щоб мертві акаунти не перехоплювали домени замість реального /careers HTML fallback.
     """
     if not slugs:
         return None
@@ -256,7 +309,7 @@ async def _probe_direct_apis(
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
     active_boards: List[ATSBoardResult] = [
-        r for r in results if isinstance(r, ATSBoardResult) and _has_active_jobs(r)
+        r for r in results if isinstance(r, ATSBoardResult) and _has_active_jobs(r, require_recent=True)
     ]
 
     if not active_boards and len(slugs) > 1:
@@ -267,7 +320,7 @@ async def _probe_direct_apis(
         ]
         sec_results = await asyncio.gather(*secondary_tasks, return_exceptions=True)
         active_boards = [
-            r for r in sec_results if isinstance(r, ATSBoardResult) and _has_active_jobs(r)
+            r for r in sec_results if isinstance(r, ATSBoardResult) and _has_active_jobs(r, require_recent=True)
         ]
 
     if not active_boards:
@@ -353,7 +406,7 @@ async def _scan_careers_pages_for_ats(
         board = await fetch_ats_board(session, provider, slug, max_jobs=max_jobs, probe_mode=False)
         if board.found:
             board.discovery_method = "careers_html_fallback"
-            if _has_active_jobs(board):
+            if _has_active_jobs(board, require_recent=False):
                 return board
             if empty_fallback is None:
                 empty_fallback = board
@@ -372,7 +425,7 @@ async def discover_and_fetch_ats(
     """
     Головна точка входу discovery:
     1) Якщо передано прямий ats_url — одразу запитуємо відповідний ATS API.
-    2) Інакше робимо швидкий паралельний API-пробінг по слагах домену (лише активні борди >0 вакансій).
+    2) Інакше робимо швидкий паралельний API-пробінг по слагах домену (лише живі борди).
     3) Якщо не знайдено — fallback-сканування /careers та головної сторінки.
     """
     if ats_url:
