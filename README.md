@@ -1,1 +1,0 @@
-# ai-visual-bot
