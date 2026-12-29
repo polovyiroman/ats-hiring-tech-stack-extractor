@@ -104,7 +104,10 @@ async def _process_target(
             return ([rec], {"status": status, "provider": "none", "jobs": 0, "techs": []})
         return ([], {"status": status, "provider": "none", "jobs": 0, "techs": []})
 
-    all_analyzed = [analyze_job(raw_job) for raw_job in board.jobs]
+    all_analyzed = [
+        analyze_job(raw_job, company_name=company_name, domain=clean_domain or board.slug)
+        for raw_job in board.jobs
+    ]
     matched = _filter_analyzed_jobs(
         all_analyzed,
         department_filter=department_filter,
@@ -156,7 +159,7 @@ async def _process_target(
         {
             "status": status,
             "provider": board.provider,
-            "jobs": len(all_analyzed),
+            "jobs": max(board.total_jobs_on_board, len(all_analyzed)),
             "techs": all_techs,
         },
     )
