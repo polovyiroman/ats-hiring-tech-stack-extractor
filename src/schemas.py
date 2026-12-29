@@ -6,14 +6,25 @@ from .ats_clients import ATSBoardResult
 from .jd_analyzer import MENTION_PRIORITY, AnalyzedJob, TechMention, is_posted_within_days
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    return _utc_now().isoformat().replace("+00:00", "Z")
 
 
 def _compute_hiring_velocity_tier(open_jobs_total: int, jobs_14d: int) -> str:
+    """
+    Прозора методика hiring_velocity_tier:
+    - None: 0 відкритих вакансій
+    - Aggressive: >= 10 нових вакансій за 14 днів АБО (>= 50 відкритих І >= 5 нових за 14 днів)
+    - Active: >= 3 нових за 14 днів АБО >= 10 відкритих вакансій
+    - Selective: 1..9 відкритих вакансій та < 3 нових за 14 днів
+    """
     if open_jobs_total <= 0:
         return "None"
-    if jobs_14d >= 10 or open_jobs_total >= 40:
+    if jobs_14d >= 10 or (open_jobs_total >= 50 and jobs_14d >= 5):
         return "Aggressive"
     if jobs_14d >= 3 or open_jobs_total >= 10:
         return "Active"
@@ -28,7 +39,18 @@ def _pick_sample_job(jobs: Sequence[AnalyzedJob]) -> AnalyzedJob:
     )
 
 
-def _compute_buying_intent_signals(
+def _apply_recency_decay(base_confidence: str, age_days: Optional[int]) -> str:
+    """Знижує confidence сигналу, якщо найсвіжіший доказ застарів."""
+    if age_days is None:
+        return base_confidence
+    if age_days > 90:
+        return "low"
+    if age_days > 45 and base_confidence == "high":
+        return "medium"
+    return base_confidence
+
+
+def _compute_hiring_signals(
     analyzed_jobs: Sequence[AnalyzedJob],
     open_jobs_total: int,
     jobs_14d: int,
@@ -36,14 +58,15 @@ def _compute_buying_intent_signals(
     remote_share_pct: float,
 ) -> Tuple[List[str], List[Dict[str, Any]]]:
     """
-    Повертає (список кодів сигналів, список доказових об'єктів signal_evidence).
-    Кожен сигнал підкріплений конкретною вакансією, датою та URL.
+    Повертає (список кодів hiring_signals, список доказових об'єктів signal_evidence).
+    Кожен сигнал підкріплений конкретною вакансією, віком у днях, датою та URL.
     """
     signals: List[str] = []
     evidence: List[Dict[str, Any]] = []
     if not analyzed_jobs:
         return (signals, evidence)
 
+    now = _utc_now()
     leader_levels = {"C-Level", "VP", "Head", "Director"}
 
     def add_signal(
@@ -52,16 +75,23 @@ def _compute_buying_intent_signals(
         reason: str,
         matching_jobs: Sequence[AnalyzedJob],
         extra_snippet: str = "",
+        apply_decay: bool = True,
     ) -> None:
         signals.append(code)
         sample = _pick_sample_job(matching_jobs)
+        age_days: Optional[int] = None
+        if sample.posted_dt is not None:
+            age_days = max(0, int((now - sample.posted_dt).total_seconds() // 86400))
+
+        final_conf = _apply_recency_decay(confidence, age_days) if apply_decay else confidence
         item: Dict[str, Any] = {
             "signal": code,
-            "confidence": confidence,
+            "confidence": final_conf,
             "reason": reason,
             "matching_jobs_count": len(matching_jobs),
             "sample_job_title": sample.raw.title,
             "sample_posted_at": sample.raw.posted_at,
+            "sample_age_days": age_days,
             "sample_job_url": sample.raw.job_url,
         }
         if extra_snippet:
@@ -132,14 +162,14 @@ def _compute_buying_intent_signals(
             sec_jobs,
         )
 
-    # 6. Migration / Greenfield project (з точним фрагментом тексту JD)
+    # 6. Active migration / greenfield project
     mig_jobs = [j for j in analyzed_jobs if j.has_migration_intent]
     if mig_jobs:
         sample = _pick_sample_job(mig_jobs)
         add_signal(
             "MIGRATION_OR_GREENFIELD_PROJECT",
             "high",
-            f"Migration, implementation, or 0-to-1 build mentioned in {len(mig_jobs)} JD(s)",
+            f"Active migration, rollout, or greenfield build described in {len(mig_jobs)} JD(s)",
             mig_jobs,
             extra_snippet=sample.migration_evidence_snippet,
         )
@@ -152,15 +182,17 @@ def _compute_buying_intent_signals(
             "high",
             f"{remote_share_pct}% of analyzed roles ({len(remote_jobs)}/{len(analyzed_jobs)}) are Remote",
             remote_jobs,
+            apply_decay=False,
         )
 
-    # 8. Aggressive expansion
+    # 8. Aggressive expansion (тільки при поєднанні обсягу й свіжої динаміки)
     if velocity_tier == "Aggressive":
         add_signal(
             "AGGRESSIVE_EXPANSION",
             "high",
             f"{open_jobs_total} open roles on ATS board ({jobs_14d} posted in last 14 days)",
             analyzed_jobs,
+            apply_decay=False,
         )
 
     return (signals, evidence)
@@ -246,7 +278,6 @@ def build_company_record(
     dept_counts = Counter(j.department for j in matched_jobs)
     hiring_departments = dict(dept_counts.most_common())
 
-    # Агрегація тех-стеку з повним покриттям доказами та класифікацією контексту
     tech_freq: Counter[str] = Counter()
     tech_by_category: Dict[str, List[str]] = {}
     best_mention_by_tech: Dict[str, TechMention] = {}
@@ -264,7 +295,6 @@ def build_company_record(
             if existing is None or MENTION_PRIORITY[mention.mention_type] > MENTION_PRIORITY[existing.mention_type]:
                 best_mention_by_tech[tech] = mention
 
-    # Сортуємо стек: спочатку найвища впевненість (internal_stack), потім частота згадок
     detected_tech_stack = sorted(
         tech_freq.keys(),
         key=lambda t: (
@@ -274,18 +304,18 @@ def build_company_record(
         reverse=True,
     )
 
-    # Повний список доказів для КОЖНОЇ технології зі стеку (без обрізання до 15)
     tech_stack_details: List[Dict[str, Any]] = []
+    confirmed_tech_stack: List[str] = []
     for tech in detected_tech_stack:
         m = best_mention_by_tech[tech]
         count = tech_freq[tech]
-        # Якщо технологія зустрічається >= 3 разів у різних вакансіях, підвищуємо confidence мінімум до medium/high
-        if m.mention_type == "internal_stack" or count >= 4:
+        if m.mention_type == "internal_stack":
             final_conf = "high"
-        elif m.mention_type == "candidate_skill" or count >= 2:
-            final_conf = "medium"
+            confirmed_tech_stack.append(tech)
+        elif m.mention_type == "candidate_skill":
+            final_conf = "high" if count >= 4 else "medium"
         else:
-            final_conf = "low"
+            final_conf = "medium" if count >= 3 else "low"
 
         tech_stack_details.append(
             {
@@ -300,7 +330,6 @@ def build_company_record(
             }
         )
 
-    # Зарплатні межі (суворо річні USD для чистоти аналітики)
     usd_yearly_jobs = [
         j
         for j in matched_jobs
@@ -315,7 +344,6 @@ def build_company_record(
     salary_jobs_count = len(usd_yearly_jobs)
     salary_basis = "USD_yearly_only" if salary_jobs_count > 0 else None
 
-    # Розбивка формату роботи (щоб знаменник remote_jobs_share_pct був 100% прозорим)
     wm_counts = Counter(j.work_mode for j in matched_jobs)
     work_mode_breakdown = {
         "Remote": wm_counts.get("Remote", 0),
@@ -329,7 +357,7 @@ def build_company_record(
         else 0.0
     )
 
-    buying_intent_signals, signal_evidence = _compute_buying_intent_signals(
+    hiring_signals, signal_evidence = _compute_hiring_signals(
         matched_jobs,
         open_jobs_total,
         jobs_14d,
@@ -372,10 +400,11 @@ def build_company_record(
         "jobs_posted_last_14d": jobs_14d,
         "hiring_velocity_tier": velocity_tier,
         "hiring_departments": hiring_departments,
+        "confirmed_tech_stack": confirmed_tech_stack,
         "detected_tech_stack": detected_tech_stack,
         "tech_stack_by_category": tech_by_category,
         "tech_stack_details": tech_stack_details,
-        "buying_intent_signals": buying_intent_signals,
+        "hiring_signals": hiring_signals,
         "signal_evidence": signal_evidence,
         "salary_min_usd": salary_min_usd,
         "salary_max_usd": salary_max_usd,
