@@ -57,7 +57,7 @@ RAW_TECH_CATALOG: Dict[str, List[Tuple[str, str, bool]]] = {
         ("ZoomInfo", r"\bzoominfo\b", False),
         ("Apollo.io", r"\bapollo\.io\b", False),
         ("Clay", r"\bclay\.com\b|\bclay\s+(?:workflows?|enrichment|tables?)\b", False),
-        ("Outreach", r"\boutreach\.io\b|\boutreach\s+(?:sequences?|cadences?|sales)\b", False),
+        ("Outreach", r"\bOutreach\.io\b|\bOutreach\s+(?:sequences?|cadences?|sales|platform|admin)\b", True),
         ("Salesloft", r"\bsalesloft\b", False),
         ("Gong", r"\bgong\.io\b|\bgong\s+(?:revenue|calls?|intelligence)\b", False),
         ("Chili Piper", r"\bchili\s*piper\b", False),
@@ -322,14 +322,26 @@ DEPARTMENT_RULES: List[Tuple[str, Pattern[str]]] = [
 
 # Класифікатор рівня (Seniority)
 SENIORITY_RULES: List[Tuple[str, Pattern[str]]] = [
-    ("C-Level", re.compile(r"\b(?:chief\s+\w+\s+officer|ceo|cto|cmo|cfo|coo|cro|cpo|ciso|cio)\b", re.IGNORECASE)),
+    (
+        "C-Level",
+        re.compile(
+            r"(?<!to the )(?<!of the )\b(?:chief\s+(?!of\s+staff)\w+\s+officer|ceo|cto|cmo|cfo|coo|cro|cpo|ciso|cio)\b(?!\s+office\b)",
+            re.IGNORECASE,
+        ),
+    ),
     ("VP", re.compile(r"\b(?:svp|evp|vp|vice\s+president)\b", re.IGNORECASE)),
     ("Head", re.compile(r"\bhead\s+of\b", re.IGNORECASE)),
     ("Director", re.compile(r"\b(?:senior\s+director|director)\b", re.IGNORECASE)),
     ("Lead / Staff / Principal", re.compile(r"\b(?:principal|staff|distinguished|architect|team\s+lead|tech\s+lead|lead)\b", re.IGNORECASE)),
     ("Manager", re.compile(r"\b(?:manager|managing)\b", re.IGNORECASE)),
     ("Senior", re.compile(r"\b(?:senior|sr\.?|iii|iv|level\s*[45])\b", re.IGNORECASE)),
-    ("Junior / Intern", re.compile(r"\b(?:junior|jr\.?|intern(?:ship)?|graduate|new\s+grad|entry[- ]level|apprentice|trainee)\b", re.IGNORECASE)),
+    (
+        "Junior / Intern",
+        re.compile(
+            r"\b(?:junior|jr\.?|intern(?:ship)?|graduate|new\s+grad|working\s+student|werkstudent|entry[- ]level|apprentice|trainee)\b",
+            re.IGNORECASE,
+        ),
+    ),
 ]
 
 # Формат роботи
