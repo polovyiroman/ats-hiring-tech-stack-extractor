@@ -1,0 +1,96 @@
+{
+    "title": "ATS Hiring Signals & JD Tech-Stack Extractor Input",
+    "description": "Extract live job postings, hiring velocity, salary ranges, buying intent signals, and internal tech stacks directly from company ATS JSON/XML feeds (Greenhouse, Lever, Ashby, Workable, SmartRecruiters, Recruitee, Personio).",
+    "type": "object",
+    "schemaVersion": 1,
+    "properties": {
+        "domains": {
+            "title": "Company Domains",
+            "type": "array",
+            "description": "List of company domains or URLs to discover ATS boards and extract hiring signals (e.g. linear.app, stripe.com, figma.com).",
+            "editor": "stringList",
+            "prefill": [
+                "linear.app",
+                "figma.com",
+                "stripe.com",
+                "webflow.com",
+                "ramp.com"
+            ]
+        },
+        "atsUrls": {
+            "title": "Direct ATS Board URLs (Optional)",
+            "type": "array",
+            "description": "Optional direct links to supported ATS boards (e.g. https://boards.greenhouse.io/figma, https://jobs.ashbyhq.com/linear). Skips discovery for these entries.",
+            "editor": "stringList",
+            "default": []
+        },
+        "outputMode": {
+            "title": "Output Mode",
+            "type": "string",
+            "description": "Choose 'per_company' for 1 aggregated row per company (best for Clay, RevOps, B2B lead enrichment) or 'per_job' for 1 row per job posting (best for recruiting and job databases).",
+            "editor": "select",
+            "enum": [
+                "per_company",
+                "per_job"
+            ],
+            "enumTitles": [
+                "Per Company (Aggregated B2B Intelligence — Recommended for Clay)",
+                "Per Job Posting (Individual Job Rows)"
+            ],
+            "default": "per_company"
+        },
+        "departmentFilter": {
+            "title": "Filter by Departments (Optional)",
+            "type": "array",
+            "description": "Keep only jobs matching these normalized departments (leave empty for all). Supported values: Engineering, Marketing, Sales / GTM, RevOps, Data & Analytics, Product, Design, Finance & Legal, HR & People, Operations, Customer Success.",
+            "editor": "stringList",
+            "default": []
+        },
+        "techKeywordsFilter": {
+            "title": "Filter by Tech Keywords (Optional)",
+            "type": "array",
+            "description": "Keep only jobs/companies mentioning at least one of these technologies in job descriptions (e.g. HubSpot, Salesforce, Snowflake, GA4, Shopify).",
+            "editor": "stringList",
+            "default": []
+        },
+        "postedWithinDays": {
+            "title": "Posted Within Last N Days",
+            "type": "integer",
+            "description": "Filter jobs posted within the last N days (e.g. 14 or 30). Set to 0 to include all active open roles.",
+            "default": 0,
+            "minimum": 0,
+            "maximum": 365
+        },
+        "maxJobsPerCompany": {
+            "title": "Max Jobs Analyzed per Company",
+            "type": "integer",
+            "description": "Safety cap on the number of job descriptions analyzed per company to keep runs fast and predictable.",
+            "default": 150,
+            "minimum": 1,
+            "maximum": 1000
+        },
+        "includeFullDescription": {
+            "title": "Include Full Job Description Text",
+            "type": "boolean",
+            "description": "When enabled (primarily for 'per_job' mode), includes cleaned plain-text full job description in output. Keep disabled for lightweight datasets.",
+            "default": false
+        },
+        "maxConcurrency": {
+            "title": "Max Concurrency",
+            "type": "integer",
+            "description": "Maximum number of parallel HTTP requests.",
+            "default": 15,
+            "minimum": 1,
+            "maximum": 30
+        },
+        "proxyConfiguration": {
+            "title": "Proxy Configuration",
+            "type": "object",
+            "description": "Optional Apify Proxy used only as fallback when scanning company /careers pages to locate hidden ATS embeds.",
+            "editor": "proxy",
+            "default": {
+                "useApifyProxy": false
+            }
+        }
+    }
+}
