@@ -110,7 +110,8 @@ def build_company_record(
     error: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Формує компактний агрегований запис для режиму outputMode='per_company' (Clay / RevOps)."""
-    open_jobs_total = len(all_analyzed_jobs)
+    jobs_analyzed = len(all_analyzed_jobs)
+    open_jobs_total = max(board.total_jobs_on_board, jobs_analyzed) if board.found else 0
     jobs_matched_filters = len(matched_jobs)
     jobs_14d = sum(1 for j in all_analyzed_jobs if is_posted_within_days(j.posted_dt, 14))
     velocity_tier = _compute_hiring_velocity_tier(open_jobs_total, jobs_14d)
@@ -188,6 +189,7 @@ def build_company_record(
         "ats_slug": board.slug if board.found else "",
         "ats_board_url": board.board_url if board.found else "",
         "open_jobs_total": open_jobs_total,
+        "jobs_analyzed": jobs_analyzed,
         "jobs_matched_filters": jobs_matched_filters,
         "jobs_posted_last_14d": jobs_14d,
         "hiring_velocity_tier": velocity_tier,
