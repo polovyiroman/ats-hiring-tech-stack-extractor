@@ -35,6 +35,7 @@ class ATSBoardResult:
     company_name: str = ""
     jobs: List[RawJob] = field(default_factory=list)
     total_jobs_on_board: int = 0
+    discovery_method: str = ""
     found: bool = False
     error: Optional[str] = None
 
@@ -604,7 +605,6 @@ async def _fetch_personio(
             if with_desc > best_desc_count:
                 best_result = candidate
                 best_desc_count = with_desc
-            # Якщо англомовний фід уже повернув описи вакансій — другий запит не потрібен
             if with_desc > 0:
                 break
 
