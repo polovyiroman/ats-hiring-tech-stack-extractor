@@ -24,13 +24,23 @@ HTML_TAG_RE = re.compile(r"<[^>]+>")
 WHITESPACE_RE = re.compile(r"\s+")
 MAX_JD_CHARS_FOR_ANALYSIS: int = 12000
 
-# Розширений regex для парсингу зарплатних вилок (включно з пробілами/крапками, K-форматом, OTE)
+# Розширений regex для парсингу зарплатних вилок (включно з US$/CA$, пробілами/крапками, K-форматом, OTE)
 SALARY_RANGE_RE = re.compile(
-    r"(?P<cur>\$|€|£|\bUSD\b|\bEUR\b|\bGBP\b|\bCAD\b|\bAUD\b)\s*"
+    r"(?P<cur>US\$|CA\$|AU\$|\$|€|£|\bUSD\b|\bEUR\b|\bGBP\b|\bCAD\b|\bAUD\b)\s*"
     r"(?P<min>\d{2,3}(?:[,.\s]\d{3})+|\d{2,3}(?:\.\d+)?\s?[kK])\s*"
     r"(?:to|-|–|—|~)\s*"
-    r"(?:(?:\$|€|£|\bUSD\b|\bEUR\b|\bGBP\b|\bCAD\b|\bAUD\b)\s*)?"
+    r"(?:(?:US\$|CA\$|AU\$|\$|€|£|\bUSD\b|\bEUR\b|\bGBP\b|\bCAD\b|\bAUD\b)\s*)?"
     r"(?P<max>\d{2,3}(?:[,.\s]\d{3})+|\d{2,3}(?:\.\d+)?\s?[kK])"
+    r"(?:\s*(?:/|per\s+)?(?P<period>year|yr|annum|annual|annually|month|mo|hour|hr))?",
+    re.IGNORECASE,
+)
+
+# Формат із валютою після суми (напр. "200,000 - 250,000 USD")
+SALARY_RANGE_POST_CUR_RE = re.compile(
+    r"(?P<min>\d{2,3}(?:[,.\s]\d{3})+|\d{2,3}(?:\.\d+)?\s?[kK])\s*"
+    r"(?:to|-|–|—|~)\s*"
+    r"(?P<max>\d{2,3}(?:[,.\s]\d{3})+|\d{2,3}(?:\.\d+)?\s?[kK])\s*"
+    r"(?P<cur>\bUSD\b|\bEUR\b|\bGBP\b|\bCAD\b|\bAUD\b|\$|€|£)"
     r"(?:\s*(?:/|per\s+)?(?P<period>year|yr|annum|annual|annually|month|mo|hour|hr))?",
     re.IGNORECASE,
 )
@@ -41,6 +51,9 @@ SALARY_TYPE_BASE_RE = re.compile(r"\b(?:base\s+salary|base\s+pay|base\s+compensa
 
 CURRENCY_SYMBOL_MAP: Dict[str, str] = {
     "$": "USD",
+    "US$": "USD",
+    "CA$": "CAD",
+    "AU$": "AUD",
     "€": "EUR",
     "£": "GBP",
     "USD": "USD",
@@ -125,7 +138,7 @@ REQUIRED_SKILL_RE = re.compile(
 
 # Патерни минулого досвіду кандидата (відсікають хибні спрацювання buying_intent_signals)
 PAST_EXPERIENCE_BEFORE_RE = re.compile(
-    r"\b(?:experience\s+(?:owning|leading|driving|with|in|building|implementing|migrating)|"
+    r"\b(?:experience\s+(?:owning|leading|driving|with|in|building|implementing|migrating|supporting|assisting)|"
     r"proven\s+(?:experience|track\s+record)|demonstrated\s+(?:expertise|experience)|"
     r"background\s+in|history\s+of|\bled\s+a\b|have\s+led|previously\s+(?:led|built|migrated)|"
     r"you'?ve\s+(?:built|led|migrated|implemented)|plus\s+if\s+you|bonus\s+if\s+you|"
@@ -364,7 +377,7 @@ def extract_salary(
 ) -> Tuple[Optional[float], Optional[float], Optional[str], Optional[str], Optional[str], Optional[str]]:
     """
     Повертає (min, max, currency, period, salary_type, salary_raw_text).
-    Комбінує нативні структуровані поля ATS та парсинг тексту вакансії.
+    Комбінує нативні структуровані поля ATS та парсинг повного тексту вакансії.
     """
     if raw_job.salary_min or raw_job.salary_max:
         raw_txt = raw_job.raw_compensation_text.strip()
@@ -384,35 +397,36 @@ def extract_salary(
         )
 
     search_blob = f"{raw_job.raw_compensation_text} {clean_text}".strip()
-    for match in SALARY_RANGE_RE.finditer(search_blob):
-        cur_raw = match.group("cur").strip().upper()
-        currency = CURRENCY_SYMBOL_MAP.get(cur_raw, cur_raw)
-        val_min = _parse_amount(match.group("min"))
-        val_max = _parse_amount(match.group("max"))
-        if val_min is None or val_max is None or val_min > val_max:
-            continue
-
-        period_raw = (match.group("period") or "").lower()
-        if period_raw in {"hour", "hr"}:
-            period = "hourly"
-            if not (15 <= val_min <= 500 and val_max <= 600):
-                continue
-        elif period_raw in {"month", "mo"}:
-            period = "monthly"
-            if not (1000 <= val_min <= 80000 and val_max <= 100000):
-                continue
-        else:
-            period = "yearly"
-            if not (20000 <= val_min <= 1000000 and val_max <= 1500000):
+    for pattern in (SALARY_RANGE_RE, SALARY_RANGE_POST_CUR_RE):
+        for match in pattern.finditer(search_blob):
+            cur_raw = match.group("cur").strip().upper()
+            currency = CURRENCY_SYMBOL_MAP.get(cur_raw, cur_raw)
+            val_min = _parse_amount(match.group("min"))
+            val_max = _parse_amount(match.group("max"))
+            if val_min is None or val_max is None or val_min > val_max:
                 continue
 
-        ctx_left = max(0, match.start() - 45)
-        ctx_right = min(len(search_blob), match.end() + 45)
-        context_window = search_blob[ctx_left:ctx_right]
-        sal_type = _detect_salary_type(context_window)
-        raw_snippet = _extract_snippet(search_blob, match.start(), match.end(), radius=35)
+            period_raw = (match.group("period") or "").lower()
+            if period_raw in {"hour", "hr"}:
+                period = "hourly"
+                if not (15 <= val_min <= 500 and val_max <= 600):
+                    continue
+            elif period_raw in {"month", "mo"}:
+                period = "monthly"
+                if not (1000 <= val_min <= 80000 and val_max <= 100000):
+                    continue
+            else:
+                period = "yearly"
+                if not (20000 <= val_min <= 1000000 and val_max <= 1500000):
+                    continue
 
-        return (round(val_min, 2), round(val_max, 2), currency, period, sal_type, raw_snippet)
+            ctx_left = max(0, match.start() - 45)
+            ctx_right = min(len(search_blob), match.end() + 45)
+            context_window = search_blob[ctx_left:ctx_right]
+            sal_type = _detect_salary_type(context_window)
+            raw_snippet = _extract_snippet(search_blob, match.start(), match.end(), radius=35)
+
+            return (round(val_min, 2), round(val_max, 2), currency, period, sal_type, raw_snippet)
 
     return (None, None, None, None, None, None)
 
@@ -641,7 +655,7 @@ def analyze_job(
         company_name=company_name,
         domain=domain,
     )
-    sal_min, sal_max, sal_cur, sal_period, sal_type, sal_raw = extract_salary(raw_job, bounded_text)
+    sal_min, sal_max, sal_cur, sal_period, sal_type, sal_raw = extract_salary(raw_job, clean_text)
 
     combined_for_intent = f"{raw_job.title}. {bounded_text}"
     has_migration, mig_snippet = _detect_active_migration_intent(combined_for_intent)
