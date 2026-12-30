@@ -1,9 +1,8 @@
+import html as html_lib
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional, Set, Tuple
-
-from bs4 import BeautifulSoup
 
 from .ats_clients import RawJob
 from .config import (
@@ -15,6 +14,12 @@ from .config import (
     WORK_MODE_ONSITE_RE,
     WORK_MODE_REMOTE_RE,
 )
+
+# Швидке очищення HTML без побудови важкого DOM-дерева BeautifulSoup
+SCRIPT_STYLE_RE = re.compile(r"<(?:script|style|noscript)[^>]*>.*?</(?:script|style|noscript)>", re.IGNORECASE | re.DOTALL)
+HTML_TAG_RE = re.compile(r"<[^>]+>")
+WHITESPACE_RE = re.compile(r"\s+")
+MAX_JD_CHARS_FOR_ANALYSIS: int = 12000
 
 # Regex для парсингу зарплатних вилок у тексті вакансій
 SALARY_RANGE_RE = re.compile(
@@ -50,10 +55,10 @@ CUSTOMER_NOISE_BEFORE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Негативний контекст для омонімічних абревіатур (напр. SAP = Special Access Program у defense/clearance)
+# Негативний контекст для омонімічних абревіатур (напр. SAP = Special Access Program або власник компанії)
 TECH_NEGATIVE_CONTEXT: Dict[str, re.Pattern[str]] = {
     "SAP": re.compile(
-        r"\b(?:sci|ts/sci|clearance|collateral|special\s+access|reinvestigation|classified|top\s+secret)\b",
+        r"\b(?:sci|ts/sci|clearance|collateral|special\s+access|reinvestigation|classified|top\s+secret|an\s+sap\s+company)\b",
         re.IGNORECASE,
     ),
 }
@@ -157,22 +162,16 @@ class AnalyzedJob:
 
 
 def clean_html_to_text(raw_html: str) -> str:
-    """Очищує HTML опису вакансії до читабельного тексту."""
+    """Швидко очищує HTML опису вакансії до чистого тексту (без важкого DOM-парсингу)."""
     if not raw_html:
         return ""
-    if "<" not in raw_html and ">" not in raw_html:
-        return re.sub(r"\s+", " ", raw_html).strip()
-
-    try:
-        soup = BeautifulSoup(raw_html, "lxml")
-    except Exception:
-        soup = BeautifulSoup(raw_html, "html.parser")
-
-    for tag in soup(["script", "style", "noscript"]):
-        tag.decompose()
-
-    text = soup.get_text(separator=" ")
-    return re.sub(r"\s+", " ", text).strip()
+    text = raw_html
+    if "<" in text and ">" in text:
+        text = SCRIPT_STYLE_RE.sub(" ", text)
+        text = HTML_TAG_RE.sub(" ", text)
+    if "&" in text:
+        text = html_lib.unescape(text)
+    return WHITESPACE_RE.sub(" ", text).strip()
 
 
 def _parse_iso_datetime(iso_str: Optional[str]) -> Optional[datetime]:
@@ -370,7 +369,7 @@ def _classify_tech_context(
     if CUSTOMER_NOISE_BEFORE_RE.search(before_window):
         return None
 
-    # 2. Відсікаємо специфічні омонімічні хибні спрацювання (напр. SAP clearance)
+    # 2. Відсікаємо специфічні омонімічні хибні спрацювання (напр. SAP clearance / an SAP company)
     neg_re = TECH_NEGATIVE_CONTEXT.get(tech_name)
     if neg_re and neg_re.search(around_window):
         return None
@@ -380,7 +379,6 @@ def _classify_tech_context(
     if internal_matches:
         last_internal = internal_matches[-1]
         between = before_window[last_internal.end() :]
-        # Якщо між 'our stack' і технологією немає кінця речення та нової вимоги до кандидата — це internal_stack
         if not SENTENCE_BREAK_RE.search(between) and not CANDIDATE_HARD_OVERRIDE_RE.search(between):
             return ("internal_stack", "high")
 
@@ -406,7 +404,7 @@ def extract_technologies(
     Витягує технології з контекстною класифікацією, відсікаючи клієнтський шум,
     омонімічні абревіатури та самозгадки бренду.
     """
-    combined = f"{title}. {clean_text}".strip()
+    combined = f"{title}. {clean_text[:MAX_JD_CHARS_FOR_ANALYSIS]}".strip()
     if not combined:
         return ([], {}, {})
 
@@ -474,24 +472,25 @@ def analyze_job(
 ) -> AnalyzedJob:
     """Повний аналіз однієї вакансії."""
     clean_text = clean_html_to_text(raw_job.description_html)
+    bounded_text = clean_text[:MAX_JD_CHARS_FOR_ANALYSIS]
     department = classify_department(raw_job.title, raw_job.department_raw)
     seniority = classify_seniority(raw_job.title)
     work_mode = classify_work_mode(
         raw_job.work_mode_raw,
         raw_job.location_raw,
         raw_job.title,
-        clean_text,
+        bounded_text,
     )
     tech_list, tech_by_cat, tech_mentions = extract_technologies(
         raw_job.title,
-        clean_text,
+        bounded_text,
         raw_job.job_url,
         company_name=company_name,
         domain=domain,
     )
-    sal_min, sal_max, sal_cur, sal_period = extract_salary(raw_job, clean_text)
+    sal_min, sal_max, sal_cur, sal_period = extract_salary(raw_job, bounded_text)
 
-    combined_for_intent = f"{raw_job.title}. {clean_text}"
+    combined_for_intent = f"{raw_job.title}. {bounded_text}"
     has_migration, mig_snippet = _detect_active_migration_intent(combined_for_intent)
     posted_dt = _parse_iso_datetime(raw_job.posted_at)
 
