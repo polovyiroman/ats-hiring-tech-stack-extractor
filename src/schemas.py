@@ -1,6 +1,7 @@
+import re
 from collections import Counter
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from .ats_clients import ATSBoardResult
 from .jd_analyzer import (
@@ -11,6 +12,8 @@ from .jd_analyzer import (
     is_posted_within_days,
 )
 
+NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
@@ -18,6 +21,11 @@ def _utc_now() -> datetime:
 
 def _utc_now_iso() -> str:
     return _utc_now().isoformat().replace("+00:00", "Z")
+
+
+def _normalize_evidence_fingerprint(snippet: str) -> str:
+    """Нормалізує цитату для дедуплікації однакових шаблонних блоків 'Our Stack'."""
+    return NON_ALNUM_RE.sub(" ", (snippet or "").lower()).strip()
 
 
 def _compute_hiring_velocity_tier(
@@ -58,6 +66,7 @@ def _compute_hiring_signals(
     open_jobs_total: int,
     jobs_14d: int,
     velocity_14d_pct: float,
+    velocity_basis: str,
     velocity_tier: str,
     remote_share_pct: float,
 ) -> Tuple[List[str], List[Dict[str, Any]]]:
@@ -171,10 +180,21 @@ def _compute_hiring_signals(
         )
 
     if velocity_tier == "Aggressive":
+        if velocity_basis == "observed_sample":
+            exp_reason = (
+                f"{open_jobs_total} open roles on ATS board "
+                f"({jobs_14d} of {len(analyzed_jobs)} analyzed posted in last 14 days; "
+                f"observed sample velocity {velocity_14d_pct}%)"
+            )
+        else:
+            exp_reason = (
+                f"{open_jobs_total} open roles on ATS board "
+                f"({jobs_14d} posted in last 14 days, {velocity_14d_pct}%)"
+            )
         add_signal(
             "AGGRESSIVE_EXPANSION",
             "high",
-            f"{open_jobs_total} open roles on ATS board ({jobs_14d} posted in last 14 days, {velocity_14d_pct}%)",
+            exp_reason,
             analyzed_jobs,
             apply_decay=False,
         )
@@ -210,8 +230,7 @@ def _compute_buying_intent_signals(
         if best_job.posted_dt is not None:
             age_days = max(0, int((now - best_job.posted_dt).total_seconds() // 86400))
 
-        base_conf = "high" if len(pairs) >= 2 else "high"
-        final_conf, status = _classify_signal_recency(base_conf, age_days)
+        final_conf, status = _classify_signal_recency("high", age_days)
         if status != "expired":
             has_active_or_stale = True
 
@@ -328,8 +347,23 @@ def build_company_record(
     )
     jobs_matched_filters = len(matched_jobs)
     jobs_14d = sum(1 for j in all_analyzed_jobs if is_posted_within_days(j.posted_dt, 14))
-    velocity_14d_pct = (
+
+    observed_velocity_14d_pct = (
         round((jobs_14d / jobs_analyzed) * 100.0, 1) if jobs_analyzed > 0 else 0.0
+    )
+    is_full_board_coverage = bool(
+        board.found and open_jobs_total > 0 and not board.truncated and jobs_coverage_pct >= 95.0
+    )
+    board_velocity_14d_pct: Optional[float] = (
+        round((jobs_14d / open_jobs_total) * 100.0, 1) if is_full_board_coverage else None
+    )
+    velocity_basis = (
+        "full_board"
+        if is_full_board_coverage
+        else ("observed_sample" if jobs_analyzed > 0 else "none")
+    )
+    velocity_14d_pct = (
+        board_velocity_14d_pct if board_velocity_14d_pct is not None else observed_velocity_14d_pct
     )
     velocity_tier = _compute_hiring_velocity_tier(open_jobs_total, jobs_14d, velocity_14d_pct)
 
@@ -339,6 +373,7 @@ def build_company_record(
     tech_freq: Counter[str] = Counter()
     detected_by_category: Dict[str, List[str]] = {}
     best_mention_by_tech: Dict[str, TechMention] = {}
+    unique_evidence_by_tech: Dict[str, Set[str]] = {}
 
     for job in matched_jobs:
         for tech in job.mentioned_technologies:
@@ -349,6 +384,9 @@ def build_company_record(
                 if t not in bucket:
                     bucket.append(t)
         for tech, mention in job.tech_mentions.items():
+            fp = _normalize_evidence_fingerprint(mention.snippet)
+            if fp:
+                unique_evidence_by_tech.setdefault(tech, set()).add(fp)
             existing = best_mention_by_tech.get(tech)
             if existing is None or MENTION_PRIORITY[mention.mention_type] > MENTION_PRIORITY[existing.mention_type]:
                 best_mention_by_tech[tech] = mention
@@ -369,6 +407,8 @@ def build_company_record(
     for tech in detected_tech_stack:
         m = best_mention_by_tech[tech]
         count = tech_freq[tech]
+        unique_ev_count = max(1, len(unique_evidence_by_tech.get(tech) or set()))
+
         if m.mention_type == "currently_used":
             final_conf = "high"
             confirmed_tech_stack.append(tech)
@@ -387,6 +427,7 @@ def build_company_record(
                 "mention_type": m.mention_type,
                 "confidence": final_conf,
                 "jobs_count": count,
+                "unique_evidence_count": unique_ev_count,
                 "sample_job_title": m.job_title,
                 "sample_job_url": m.job_url,
                 "evidence_snippet": m.snippet,
@@ -425,6 +466,7 @@ def build_company_record(
         open_jobs_total,
         jobs_14d,
         velocity_14d_pct,
+        velocity_basis,
         velocity_tier,
         remote_share_pct,
     )
@@ -472,6 +514,9 @@ def build_company_record(
         "jobs_matched_filters": jobs_matched_filters,
         "jobs_posted_last_14d": jobs_14d,
         "hiring_velocity_14d_pct": velocity_14d_pct,
+        "observed_hiring_velocity_14d_pct": observed_velocity_14d_pct,
+        "board_hiring_velocity_14d_pct": board_velocity_14d_pct,
+        "hiring_velocity_basis": velocity_basis,
         "hiring_velocity_tier": velocity_tier,
         "hiring_departments": hiring_departments,
         "confirmed_tech_stack": confirmed_tech_stack,
