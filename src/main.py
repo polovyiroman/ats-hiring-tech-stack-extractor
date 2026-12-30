@@ -7,7 +7,7 @@ from aiohttp import web
 from apify import Actor
 from curl_cffi.requests import AsyncSession
 
-from .ats_clients import RawJob
+from .ats_clients import ATSBoardResult, RawJob
 from .ats_discovery import (
     derive_company_name_from_domain,
     discover_and_fetch_ats,
@@ -19,6 +19,7 @@ from .schemas import build_company_record, build_job_record
 
 EVENT_COMPANY_ENRICHED = "company-enriched"
 EVENT_JOB_EXTRACTED = "job-extracted"
+TARGET_TIMEOUT_SECONDS: float = 45.0
 
 
 async def _safe_charge(event_name: str, count: int = 1) -> Tuple[int, bool]:
@@ -315,18 +316,27 @@ async def _run_standby_server() -> None:
         include_full = request.query.get("includeFullDescription", "false").lower() == "true"
 
         async with AsyncSession(impersonate="chrome") as session:
-            records, meta = await _process_target(
-                session,
-                domain=domain or None,
-                ats_url=ats_url or None,
-                output_mode=output_mode,
-                department_filter=dept_filter,
-                tech_keywords_filter=tech_filter,
-                posted_within_days=posted_days,
-                max_jobs_per_company=max_jobs,
-                include_full_description=include_full,
-                proxy_url=None,
-            )
+            try:
+                records, meta = await asyncio.wait_for(
+                    _process_target(
+                        session,
+                        domain=domain or None,
+                        ats_url=ats_url or None,
+                        output_mode=output_mode,
+                        department_filter=dept_filter,
+                        tech_keywords_filter=tech_filter,
+                        posted_within_days=posted_days,
+                        max_jobs_per_company=max_jobs,
+                        include_full_description=include_full,
+                        proxy_url=None,
+                    ),
+                    timeout=TARGET_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                return web.json_response(
+                    {"error": f"Target timed out after {int(TARGET_TIMEOUT_SECONDS)}s"},
+                    status=504,
+                )
 
         if meta.get("billable") and records:
             if output_mode == "per_company":
@@ -372,7 +382,7 @@ async def main() -> None:
         posted_within_days: int = max(0, int(actor_input.get("postedWithinDays") or 0))
         max_jobs_per_company: int = max(1, min(1000, int(actor_input.get("maxJobsPerCompany") or 150)))
         include_full_description: bool = bool(actor_input.get("includeFullDescription") or False)
-        max_concurrency: int = max(1, min(30, int(actor_input.get("maxConcurrency") or 15)))
+        max_concurrency: int = max(1, min(15, int(actor_input.get("maxConcurrency") or 6)))
         proxy_input: Dict[str, Any] = actor_input.get("proxyConfiguration") or {}
 
         targets: List[Tuple[Optional[str], Optional[str]]] = []
@@ -403,7 +413,7 @@ async def main() -> None:
 
         Actor.log.info(
             f"Starting ATS extraction for {len(targets)} targets "
-            f"(outputMode={output_mode}, maxConcurrency={max_concurrency})."
+            f"(outputMode={output_mode}, maxConcurrency={max_concurrency}, targetTimeout={int(TARGET_TIMEOUT_SECONDS)}s)."
         )
 
         proxy_config = None
@@ -427,18 +437,22 @@ async def main() -> None:
                     if budget_exhausted:
                         return
                     p_url = await proxy_config.new_url() if proxy_config else None
+                    target_label = dom or ats_u or "unknown"
                     try:
-                        records, meta = await _process_target(
-                            session,
-                            domain=dom,
-                            ats_url=ats_u,
-                            output_mode=output_mode,
-                            department_filter=department_filter,
-                            tech_keywords_filter=tech_keywords_filter,
-                            posted_within_days=posted_within_days,
-                            max_jobs_per_company=max_jobs_per_company,
-                            include_full_description=include_full_description,
-                            proxy_url=p_url,
+                        records, meta = await asyncio.wait_for(
+                            _process_target(
+                                session,
+                                domain=dom,
+                                ats_url=ats_u,
+                                output_mode=output_mode,
+                                department_filter=department_filter,
+                                tech_keywords_filter=tech_keywords_filter,
+                                posted_within_days=posted_within_days,
+                                max_jobs_per_company=max_jobs_per_company,
+                                include_full_description=include_full_description,
+                                proxy_url=p_url,
+                            ),
+                            timeout=TARGET_TIMEOUT_SECONDS,
                         )
                         status_counts[meta["status"]] += 1
                         if meta["provider"] and meta["provider"] != "none":
@@ -467,13 +481,40 @@ async def main() -> None:
                                         budget_exhausted = True
 
                         Actor.log.info(
-                            f"[{dom or ats_u}] status={meta['status']} "
+                            f"[{target_label}] status={meta['status']} "
                             f"ats={meta['provider']} via={meta.get('discovery_method')} "
                             f"jobs={meta['jobs']} techs={len(meta['techs'])}"
                         )
+                    except asyncio.TimeoutError:
+                        status_counts["timeout"] += 1
+                        discovery_counts["timeout"] += 1
+                        err_msg = f"Target processing timed out after {int(TARGET_TIMEOUT_SECONDS)}s"
+                        Actor.log.warning(f"[{target_label}] {err_msg}")
+                        if output_mode == "per_company":
+                            clean_dom = normalize_domain(dom or "")
+                            cname = derive_company_name_from_domain(clean_dom) if clean_dom else target_label
+                            empty_board = ATSBoardResult(
+                                provider="none",
+                                slug="",
+                                board_url="",
+                                discovery_method="timeout",
+                                found=False,
+                                error=err_msg,
+                            )
+                            rec = build_company_record(
+                                domain=clean_dom or target_label,
+                                company_name=cname,
+                                board=empty_board,
+                                all_analyzed_jobs=[],
+                                matched_jobs=[],
+                                scan_status="timeout",
+                                error=err_msg,
+                            )
+                            await Actor.push_data([rec])
+                            total_pushed += 1
                     except Exception as exc:
                         status_counts["error"] += 1
-                        Actor.log.error(f"[{dom or ats_u}] Unexpected error: {exc}")
+                        Actor.log.error(f"[{target_label}] Unexpected error: {exc}")
 
             await asyncio.gather(*(worker(dom, ats_u) for dom, ats_u in targets))
 
