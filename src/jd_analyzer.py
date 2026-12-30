@@ -15,22 +15,29 @@ from .config import (
     WORK_MODE_REMOTE_RE,
 )
 
-# Швидке очищення HTML без побудови важкого DOM-дерева BeautifulSoup
-SCRIPT_STYLE_RE = re.compile(r"<(?:script|style|noscript)[^>]*>.*?</(?:script|style|noscript)>", re.IGNORECASE | re.DOTALL)
+# Швидке очищення HTML без побудови важкого DOM-дерева
+SCRIPT_STYLE_RE = re.compile(
+    r"<(?:script|style|noscript)[^>]*>.*?</(?:script|style|noscript)>",
+    re.IGNORECASE | re.DOTALL,
+)
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 WHITESPACE_RE = re.compile(r"\s+")
 MAX_JD_CHARS_FOR_ANALYSIS: int = 12000
 
-# Regex для парсингу зарплатних вилок у тексті вакансій
+# Розширений regex для парсингу зарплатних вилок (включно з пробілами/крапками, K-форматом, OTE)
 SALARY_RANGE_RE = re.compile(
     r"(?P<cur>\$|€|£|\bUSD\b|\bEUR\b|\bGBP\b|\bCAD\b|\bAUD\b)\s*"
-    r"(?P<min>\d{2,3}(?:,\d{3})+|\d{2,3}(?:\.\d+)?\s?[kK])\s*"
-    r"(?:to|-|–|—)\s*"
+    r"(?P<min>\d{2,3}(?:[,.\s]\d{3})+|\d{2,3}(?:\.\d+)?\s?[kK])\s*"
+    r"(?:to|-|–|—|~)\s*"
     r"(?:(?:\$|€|£|\bUSD\b|\bEUR\b|\bGBP\b|\bCAD\b|\bAUD\b)\s*)?"
-    r"(?P<max>\d{2,3}(?:,\d{3})+|\d{2,3}(?:\.\d+)?\s?[kK])"
+    r"(?P<max>\d{2,3}(?:[,.\s]\d{3})+|\d{2,3}(?:\.\d+)?\s?[kK])"
     r"(?:\s*(?:/|per\s+)?(?P<period>year|yr|annum|annual|annually|month|mo|hour|hr))?",
     re.IGNORECASE,
 )
+
+SALARY_TYPE_OTE_RE = re.compile(r"\b(?:ote|on[- ]target\s+earnings?)\b", re.IGNORECASE)
+SALARY_TYPE_TOTAL_RE = re.compile(r"\b(?:total\s+comp(?:ensation)?|total\s+cash|tc)\b", re.IGNORECASE)
+SALARY_TYPE_BASE_RE = re.compile(r"\b(?:base\s+salary|base\s+pay|base\s+compensation|annual\s+base)\b", re.IGNORECASE)
 
 CURRENCY_SYMBOL_MAP: Dict[str, str] = {
     "$": "USD",
@@ -55,7 +62,7 @@ CUSTOMER_NOISE_BEFORE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Негативний контекст для омонімічних абревіатур (напр. SAP = Special Access Program або власник компанії)
+# Негативний контекст для омонімічних абревіатур
 TECH_NEGATIVE_CONTEXT: Dict[str, re.Pattern[str]] = {
     "SAP": re.compile(
         r"\b(?:sci|ts/sci|clearance|collateral|special\s+access|reinvestigation|classified|top\s+secret|an\s+sap\s+company)\b",
@@ -63,7 +70,7 @@ TECH_NEGATIVE_CONTEXT: Dict[str, re.Pattern[str]] = {
     ),
 }
 
-# Суворі патерни прямого внутрішнього володіння стеком (перевіряються ПЕРЕД згадкою технології)
+# Суворі патерни прямого внутрішнього володіння стеком (currently_used)
 STRONG_INTERNAL_STACK_BEFORE_RE = re.compile(
     r"(?:(?<!everything\s)\bwe\s+use\b|\bour\s+(?:tech\s+|technology\s+|data\s+|modern\s+)?stack\b|"
     r"\bour\s+stack\s+includes\b|\btechnologies\s+we\s+use\b|"
@@ -81,53 +88,119 @@ STRONG_INTERNAL_STACK_BEFORE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Вузькі патерни внутрішнього стеку, що стоять безпосередньо ПІСЛЯ згадки технології
 STRONG_INTERNAL_STACK_AFTER_RE = re.compile(
     r"^(?:[\s,/&a-zA-Z0-9.+-]{0,35})\b(?:in\s+the\s+backend|for\s+employees|stages,\s+next\s+steps)\b",
     re.IGNORECASE,
 )
 
-# Жорсткі вимоги до кандидата (перебивають далекий internal_stack, якщо стоять ПІСЛЯ нього)
-CANDIDATE_HARD_OVERRIDE_RE = re.compile(
-    r"\b(?:experience\s+(?:with|in|using|coding|building|integrating|working|owning)|"
-    r"proficien(?:t|cy)\s+(?:with|in)|familiarity\s+with|knowledge\s+of|"
-    r"fluency\s+(?:with|in)|hands[- ]on|skills\s+in\s+one\s+or\s+more|"
-    r"background\s+(?:with|in|working\s+with)|comfort(?:able)?\s+(?:with|working)|"
-    r"expect\s+strong|strong\s+(?:ability|skills|coding|\w+\s+fundamentals)|"
-    r"nice[- ]to[- ]haves?|preferred|bonus\s+if|"
-    r"exposure\s+to|worked\s+with|accreditations?|certifications?)\b",
+# Бажана компетенція кандидата (preferred)
+PREFERRED_SKILL_RE = re.compile(
+    r"\b(?:nice[- ]to[- ]haves?|preferred|preference\s+for|bonus\s+(?:if|points?)|"
+    r"a\s+plus|plus\s+if|ideal(?:ly)?|desirable|advantageous|optional|"
+    r"familiarity\s+with|exposure\s+to)\b",
     re.IGNORECASE,
 )
 
-# Повні маркери вимог до кандидата (включно з переліками 'such as', 'e.g.', 'or similar')
-CANDIDATE_SKILL_RE = re.compile(
+# Обов'язкова вимога до кандидата (required)
+REQUIRED_HARD_OVERRIDE_RE = re.compile(
     r"\b(?:experience\s+(?:with|in|using|coding|building|integrating|working|owning)|"
-    r"proficien(?:t|cy)\s+(?:with|in)|familiarity\s+with|knowledge\s+of|"
+    r"proficien(?:t|cy)\s+(?:with|in)|knowledge\s+of|"
     r"fluency\s+(?:with|in)|hands[- ]on|skills\s+in\s+one\s+or\s+more|"
     r"background\s+(?:with|in|working\s+with)|comfort(?:able)?\s+(?:with|working)|"
     r"expect\s+strong|strong\s+(?:ability|skills|coding|\w+\s+fundamentals)|"
-    r"nice[- ]to[- ]haves?|preferred|bonus\s+if|"
-    r"exposure\s+to|worked\s+with|or\s+similar|e\.g\.|such\s+as|comparable|"
-    r"accreditations?|certifications?)\b",
+    r"worked\s+with|accreditations?|certifications?|must\s+have|required)\b",
     re.IGNORECASE,
 )
 
-# Патерни минулого досвіду кандидата (відсікають хибні спрацювання MIGRATION_OR_GREENFIELD_PROJECT)
+REQUIRED_SKILL_RE = re.compile(
+    r"\b(?:experience\s+(?:with|in|using|coding|building|integrating|working|owning)|"
+    r"proficien(?:t|cy)\s+(?:with|in)|knowledge\s+of|"
+    r"fluency\s+(?:with|in)|hands[- ]on|skills\s+in\s+one\s+or\s+more|"
+    r"background\s+(?:with|in|working\s+with)|comfort(?:able)?\s+(?:with|working)|"
+    r"expect\s+strong|strong\s+(?:ability|skills|coding|\w+\s+fundamentals)|"
+    r"worked\s+with|or\s+similar|e\.g\.|such\s+as|comparable|"
+    r"accreditations?|certifications?|must\s+have|required)\b",
+    re.IGNORECASE,
+)
+
+# Патерни минулого досвіду кандидата (відсікають хибні спрацювання buying_intent_signals)
 PAST_EXPERIENCE_BEFORE_RE = re.compile(
-    r"\b(?:experience\s+(?:owning|leading|driving|with|in|building)|"
+    r"\b(?:experience\s+(?:owning|leading|driving|with|in|building|implementing|migrating)|"
     r"proven\s+(?:experience|track\s+record)|demonstrated\s+(?:expertise|experience)|"
-    r"background\s+in|history\s+of|\bled\s+a\b|have\s+led|"
-    r"you'?ve\s+(?:built|led|migrated)|plus\s+if\s+you|bonus\s+if\s+you|"
+    r"background\s+in|history\s+of|\bled\s+a\b|have\s+led|previously\s+(?:led|built|migrated)|"
+    r"you'?ve\s+(?:built|led|migrated|implemented)|plus\s+if\s+you|bonus\s+if\s+you|"
     r"accreditations?|certifications?)\b",
     re.IGNORECASE,
 )
 
 SENTENCE_BREAK_RE = re.compile(r"[.!?]\s+")
 
+# Вузькі проєктні тригери комерційного Buying Intent (тільки з прямою доказовою цитатою)
+BUYING_INTENT_RULES: List[Tuple[str, re.Pattern[str], str]] = [
+    (
+        "CRM_IMPLEMENTATION_OR_MIGRATION",
+        re.compile(
+            r"\b(?:migrat(?:e|ing|ion)|implement(?:ing|ation)|roll(?:ing)?\s+out|transition(?:ing)?|evaluat(?:e|ing)\s+and\s+migrat(?:e|ing))\s+"
+            r"(?:to|from|of|our|a\s+new)?\s*(?:salesforce|hubspot|crm(?:\s+platform|\s+system)?|salesforce\s+cpq)\b",
+            re.IGNORECASE,
+        ),
+        "Potential demand for CRM implementation, data migration, or RevOps systems integration services.",
+    ),
+    (
+        "ERP_FINANCE_MIGRATION",
+        re.compile(
+            r"\b(?:migrat(?:e|ing|ion)|implement(?:ing|ation)|roll(?:ing)?\s+out|transition(?:ing)?|evaluat(?:e|ing)\s+and\s+migrat(?:e|ing))\s+"
+            r"(?:to|from|of|our|a\s+new)?\s*(?:workday|netsuite|sap|coupa|anaplan|erp(?:\s+platform|\s+system)?|p2p\s+platform)\b"
+            r"|\bmigration\s+to\s+a\s+new\s+platform\s+such\s+as\s+(?:workday|netsuite|sap|coupa)\b",
+            re.IGNORECASE,
+        ),
+        "Potential demand for ERP/finance migration consulting, implementation partners, or enterprise integration.",
+    ),
+    (
+        "DATA_INFRASTRUCTURE_BUILD_OR_MIGRATION",
+        re.compile(
+            r"\b(?:migrat(?:e|ing|ion)|implement(?:ing|ation)|build(?:ing)?|architect(?:ing)?|moderniz(?:e|ing|ation))\s+"
+            r"(?:to|of|our|the|a\s+new|a\s+first)?\s*(?:snowflake|bigquery|databricks|redshift|clickhouse|data\s+warehouse|data\s+platform|analytics\s+stack|modern\s+data\s+stack)\b",
+            re.IGNORECASE,
+        ),
+        "Potential demand for data warehouse tooling, ETL/ELT connectors, or data engineering consulting.",
+    ),
+    (
+        "MARTECH_MODERNIZATION",
+        re.compile(
+            r"\b(?:migrat(?:e|ing|ion)|implement(?:ing|ation)|roll(?:ing)?\s+out|overhaul(?:ing)?|moderniz(?:e|ing|ation))\s+"
+            r"(?:to|of|our|a\s+new)?\s*(?:marketo|braze|klaviyo|customer\.io|iterable|segment|rudderstack|cdp|ga4|sgtm|martech\s+stack|marketing\s+automation(?:\s+platform)?)\b",
+            re.IGNORECASE,
+        ),
+        "Potential demand for MarTech platforms, server-side tracking, CDP setup, or lifecycle agency services.",
+    ),
+    (
+        "CLOUD_OR_SECURITY_MIGRATION",
+        re.compile(
+            r"\b(?:migrat(?:e|ing|ion)|transition(?:ing)?|roll(?:ing)?\s+out)\s+"
+            r"(?:to|from|of|our)?\s*(?:aws|gcp|google\s+cloud|azure|kubernetes|terraform|okta|iam\s+configuration|zero[- ]trust|cloud\s+infrastructure)\b",
+            re.IGNORECASE,
+        ),
+        "Potential demand for cloud migration, DevOps/IaC automation, or IAM/security modernization solutions.",
+    ),
+    (
+        "REVOPS_OR_GREENFIELD_TRANSFORMATION",
+        re.compile(
+            r"\b(?:greenfield\s+(?:project|build|implementation|architecture|platform|system|migration)"
+            r"|(?:build(?:ing)?|architect(?:ing)?|establish(?:ing)?)\s+(?:our|the|a)?\s*(?:new\s+|first\s+)?(?:revops|data|analytics|martech|crm|cloud|platform)\s+(?:stack|function|infrastructure|architecture)\s+from\s+scratch"
+            r"|0[- ]to[- ]1\s+(?:platform|infrastructure|data|analytics|revops)\s+(?:build|rollout|implementation))\b",
+            re.IGNORECASE,
+        ),
+        "Greenfield initiative indicating likely budget for new vendor evaluation, tooling, or implementation support.",
+    ),
+]
+
+# Пріоритет 4-рівневої таксономії Tech Stack
 MENTION_PRIORITY: Dict[str, int] = {
-    "internal_stack": 3,
-    "candidate_skill": 2,
-    "general_mention": 1,
+    "currently_used": 4,
+    "required": 3,
+    "preferred": 2,
+    "mentioned": 1,
 }
 
 
@@ -135,11 +208,21 @@ MENTION_PRIORITY: Dict[str, int] = {
 class TechMention:
     tech: str
     category: str
-    mention_type: str  # internal_stack | candidate_skill | general_mention
+    mention_type: str  # currently_used | required | preferred | mentioned
     confidence: str    # high | medium | low
     snippet: str
     job_title: str
     job_url: str
+
+
+@dataclass
+class BuyingIntentMatch:
+    signal: str
+    commercial_relevance: str
+    snippet: str
+    job_title: str
+    job_url: str
+    posted_at: Optional[str]
 
 
 @dataclass
@@ -156,13 +239,16 @@ class AnalyzedJob:
     salary_max: Optional[float] = None
     salary_currency: Optional[str] = None
     salary_period: Optional[str] = None
+    salary_type: Optional[str] = None
+    salary_raw_text: Optional[str] = None
     has_migration_intent: bool = False
     migration_evidence_snippet: str = ""
+    buying_intents: List[BuyingIntentMatch] = field(default_factory=list)
     posted_dt: Optional[datetime] = None
 
 
 def clean_html_to_text(raw_html: str) -> str:
-    """Швидко очищує HTML опису вакансії до чистого тексту (без важкого DOM-парсингу)."""
+    """Швидко очищує HTML опису вакансії до чистого тексту."""
     if not raw_html:
         return ""
     text = raw_html
@@ -245,33 +331,59 @@ def classify_work_mode(
 
 
 def _parse_amount(token: str) -> Optional[float]:
-    cleaned = token.strip().replace(",", "").lower()
+    cleaned = token.strip().lower()
     if not cleaned:
         return None
     multiplier = 1.0
     if cleaned.endswith("k"):
         multiplier = 1000.0
         cleaned = cleaned[:-1].strip()
+        cleaned = cleaned.replace(",", "").replace(" ", "")
+    else:
+        # Прибираємо розділювачі тисяч (кома, пробіл, крапка перед 3 цифрами)
+        cleaned = re.sub(r"[,.\s](?=\d{3}(?:\b|$))", "", cleaned)
     try:
         return float(cleaned) * multiplier
     except ValueError:
         return None
 
 
+def _detect_salary_type(context_window: str) -> str:
+    if SALARY_TYPE_OTE_RE.search(context_window):
+        return "ote"
+    if SALARY_TYPE_TOTAL_RE.search(context_window):
+        return "total_compensation"
+    if SALARY_TYPE_BASE_RE.search(context_window):
+        return "base"
+    return "unspecified"
+
+
 def extract_salary(
     raw_job: RawJob,
     clean_text: str,
-) -> Tuple[Optional[float], Optional[float], Optional[str], Optional[str]]:
-    """Повертає (min, max, currency, period), комбінуючи нативні дані ATS і парсинг тексту JD."""
+) -> Tuple[Optional[float], Optional[float], Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """
+    Повертає (min, max, currency, period, salary_type, salary_raw_text).
+    Комбінує нативні структуровані поля ATS та парсинг тексту вакансії.
+    """
     if raw_job.salary_min or raw_job.salary_max:
+        raw_txt = raw_job.raw_compensation_text.strip()
+        if not raw_txt:
+            cur_str = raw_job.salary_currency or "USD"
+            lo = f"{int(round(raw_job.salary_min)):,}" if raw_job.salary_min else ""
+            hi = f"{int(round(raw_job.salary_max)):,}" if raw_job.salary_max else ""
+            raw_txt = f"{cur_str} {lo}-{hi} ({raw_job.salary_period or 'yearly'})".strip()
+        sal_type = _detect_salary_type(raw_txt)
         return (
             raw_job.salary_min,
             raw_job.salary_max,
             raw_job.salary_currency or "USD",
             raw_job.salary_period or "yearly",
+            sal_type,
+            raw_txt,
         )
 
-    search_blob = f"{raw_job.raw_compensation_text} {clean_text}"
+    search_blob = f"{raw_job.raw_compensation_text} {clean_text}".strip()
     for match in SALARY_RANGE_RE.finditer(search_blob):
         cur_raw = match.group("cur").strip().upper()
         currency = CURRENCY_SYMBOL_MAP.get(cur_raw, cur_raw)
@@ -294,9 +406,15 @@ def extract_salary(
             if not (20000 <= val_min <= 1000000 and val_max <= 1500000):
                 continue
 
-        return (round(val_min, 2), round(val_max, 2), currency, period)
+        ctx_left = max(0, match.start() - 45)
+        ctx_right = min(len(search_blob), match.end() + 45)
+        context_window = search_blob[ctx_left:ctx_right]
+        sal_type = _detect_salary_type(context_window)
+        raw_snippet = _extract_snippet(search_blob, match.start(), match.end(), radius=35)
 
-    return (None, None, None, None)
+        return (round(val_min, 2), round(val_max, 2), currency, period, sal_type, raw_snippet)
+
+    return (None, None, None, None, None, None)
 
 
 def _extract_snippet(text: str, start: int, end: int, radius: int = 65) -> str:
@@ -311,7 +429,6 @@ def _extract_snippet(text: str, start: int, end: int, radius: int = 65) -> str:
 
 
 def _build_self_brand_tokens(company_name: str, domain: str) -> Set[str]:
-    """Формує набір нормалізованих токенів власного бренду компанії для фільтрації самозгадок."""
     tokens: Set[str] = set()
     if company_name:
         norm_name = re.sub(r"[^a-z0-9]", "", company_name.lower())
@@ -327,7 +444,6 @@ def _build_self_brand_tokens(company_name: str, domain: str) -> Set[str]:
 
 
 def _is_self_brand_tech(tech_name: str, self_tokens: Set[str]) -> bool:
-    """Повертає True, якщо технологія є власним продуктом/брендом компанії, яку ми скануємо."""
     if not self_tokens:
         return False
 
@@ -357,39 +473,48 @@ def _classify_tech_context(
     end: int,
 ) -> Optional[Tuple[str, str]]:
     """
-    Класифікує контекст згадки технології:
-    - Повертає None для клієнтського шуму та омонімічних абревіатур (напр. SAP clearance).
-    - Інакше повертає (mention_type, confidence).
+    4-рівнева класифікація контексту згадки технології:
+    - None: клієнтський шум або омонімічна абревіатура.
+    - ('currently_used', 'high'): пряме підтвердження внутрішнього стеку.
+    - ('preferred', 'medium'): бажана / bonus компетенція кандидата.
+    - ('required', 'medium'): обов'язкова вимога до кандидата.
+    - ('mentioned', 'low'): загальна згадка.
     """
     before_window = text[max(0, start - 130) : start]
     after_window = text[end : min(len(text), end + 50)]
     around_window = text[max(0, start - 100) : min(len(text), end + 80)]
 
-    # 1. Відсікаємо згадки клієнтів у секції "About Us"
     if CUSTOMER_NOISE_BEFORE_RE.search(before_window):
         return None
 
-    # 2. Відсікаємо специфічні омонімічні хибні спрацювання (напр. SAP clearance / an SAP company)
     neg_re = TECH_NEGATIVE_CONTEXT.get(tech_name)
     if neg_re and neg_re.search(around_window):
         return None
 
-    # 3. Пряме підтвердження внутрішнього стеку (беремо найближчий збіг перед технологією)
+    # 1. Пряме підтвердження внутрішнього стеку (currently_used)
     internal_matches = list(STRONG_INTERNAL_STACK_BEFORE_RE.finditer(before_window))
     if internal_matches:
         last_internal = internal_matches[-1]
         between = before_window[last_internal.end() :]
-        if not SENTENCE_BREAK_RE.search(between) and not CANDIDATE_HARD_OVERRIDE_RE.search(between):
-            return ("internal_stack", "high")
+        if (
+            not SENTENCE_BREAK_RE.search(between)
+            and not REQUIRED_HARD_OVERRIDE_RE.search(between)
+            and not PREFERRED_SKILL_RE.search(between)
+        ):
+            return ("currently_used", "high")
 
     if STRONG_INTERNAL_STACK_AFTER_RE.search(after_window):
-        return ("internal_stack", "high")
+        return ("currently_used", "high")
 
-    # 4. Вимога до кандидата / бажана навичка
-    if CANDIDATE_SKILL_RE.search(before_window) or CANDIDATE_SKILL_RE.search(after_window):
-        return ("candidate_skill", "medium")
+    # 2. Бажана компетенція (preferred)
+    if PREFERRED_SKILL_RE.search(before_window) or PREFERRED_SKILL_RE.search(after_window):
+        return ("preferred", "medium")
 
-    return ("general_mention", "low")
+    # 3. Вимога до кандидата (required)
+    if REQUIRED_SKILL_RE.search(before_window) or REQUIRED_SKILL_RE.search(after_window):
+        return ("required", "medium")
+
+    return ("mentioned", "low")
 
 
 def extract_technologies(
@@ -400,10 +525,7 @@ def extract_technologies(
     company_name: str = "",
     domain: str = "",
 ) -> Tuple[List[str], Dict[str, List[str]], Dict[str, TechMention]]:
-    """
-    Витягує технології з контекстною класифікацією, відсікаючи клієнтський шум,
-    омонімічні абревіатури та самозгадки бренду.
-    """
+    """Витягує технології з 4-рівневою контекстною класифікацією та цитатами."""
     combined = f"{title}. {clean_text[:MAX_JD_CHARS_FOR_ANALYSIS]}".strip()
     if not combined:
         return ([], {}, {})
@@ -437,7 +559,7 @@ def extract_technologies(
                     job_title=title,
                     job_url=job_url,
                 )
-                if score == 3:
+                if score == 4:
                     break
 
         if best_mention is not None and tech_name not in mentions:
@@ -448,11 +570,42 @@ def extract_technologies(
     return (found_list, by_category, mentions)
 
 
+def _detect_buying_intents(
+    combined_text: str,
+    job_title: str,
+    job_url: str,
+    posted_at: Optional[str],
+) -> List[BuyingIntentMatch]:
+    """Виявляє вузькі проєктні сигнали комерційного попиту з прямою цитатою."""
+    matches: List[BuyingIntentMatch] = []
+    seen_codes: Set[str] = set()
+
+    for code, pattern, relevance in BUYING_INTENT_RULES:
+        for m in pattern.finditer(combined_text):
+            before_window = combined_text[max(0, m.start() - 110) : m.start()]
+            after_window = combined_text[m.end() : min(len(combined_text), m.end() + 45)]
+            if PAST_EXPERIENCE_BEFORE_RE.search(before_window):
+                continue
+            if re.search(r"\b(?:accreditations?|certifications?)\b", after_window, re.IGNORECASE):
+                continue
+            if code not in seen_codes:
+                seen_codes.add(code)
+                matches.append(
+                    BuyingIntentMatch(
+                        signal=code,
+                        commercial_relevance=relevance,
+                        snippet=_extract_snippet(combined_text, m.start(), m.end(), radius=75),
+                        job_title=job_title,
+                        job_url=job_url,
+                        posted_at=posted_at,
+                    )
+                )
+            break
+
+    return matches
+
+
 def _detect_active_migration_intent(combined_text: str) -> Tuple[bool, str]:
-    """
-    Визначає активний проєкт міграції / впровадження, відсікаючи вимоги
-    щодо минулого досвіду кандидата ('Led a migration...', 'Experience owning 0 to 1...').
-    """
     for m in INTENT_MIGRATION_RE.finditer(combined_text):
         before_window = combined_text[max(0, m.start() - 110) : m.start()]
         after_window = combined_text[m.end() : min(len(combined_text), m.end() + 45)]
@@ -488,10 +641,17 @@ def analyze_job(
         company_name=company_name,
         domain=domain,
     )
-    sal_min, sal_max, sal_cur, sal_period = extract_salary(raw_job, bounded_text)
+    sal_min, sal_max, sal_cur, sal_period, sal_type, sal_raw = extract_salary(raw_job, bounded_text)
 
     combined_for_intent = f"{raw_job.title}. {bounded_text}"
     has_migration, mig_snippet = _detect_active_migration_intent(combined_for_intent)
+    buying_intents = _detect_buying_intents(
+        combined_for_intent, raw_job.title, raw_job.job_url, raw_job.posted_at
+    )
+    if buying_intents and not has_migration:
+        has_migration = True
+        mig_snippet = buying_intents[0].snippet
+
     posted_dt = _parse_iso_datetime(raw_job.posted_at)
 
     return AnalyzedJob(
@@ -507,7 +667,10 @@ def analyze_job(
         salary_max=sal_max,
         salary_currency=sal_cur,
         salary_period=sal_period,
+        salary_type=sal_type,
+        salary_raw_text=sal_raw,
         has_migration_intent=has_migration,
         migration_evidence_snippet=mig_snippet,
+        buying_intents=buying_intents,
         posted_dt=posted_dt,
     )
