@@ -425,6 +425,11 @@ async def _fetch_workable(
 
         all_items = data.get("jobs") or []
         total_on_board = len(all_items)
+
+        # Покинуті/тестові акаунти Workable повертають 200 OK і jobs: [] — не видаємо їх за активний ATS
+        if total_on_board == 0:
+            return ATSBoardResult("workable", slug, board_url, found=False, coverage_reason="not_found")
+
         company_name = (data.get("name") or "").strip()
         lim = _slice_limit(max_jobs)
 
