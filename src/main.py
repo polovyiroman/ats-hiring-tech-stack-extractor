@@ -19,7 +19,7 @@ from .schemas import build_company_record, build_job_record
 
 EVENT_COMPANY_ENRICHED = "company-enriched"
 EVENT_JOB_EXTRACTED = "job-extracted"
-TARGET_TIMEOUT_SECONDS: float = 45.0
+TARGET_TIMEOUT_SECONDS: float = 60.0
 
 
 async def _safe_charge(event_name: str, count: int = 1) -> Tuple[int, bool]:
@@ -148,10 +148,16 @@ async def _process_target(
         return ([], meta)
 
     unique_raw_jobs = _deduplicate_raw_jobs(board.jobs)
-    all_analyzed = [
-        analyze_job(raw_job, company_name=company_name, domain=clean_domain or board.slug)
-        for raw_job in unique_raw_jobs
-    ]
+    all_analyzed: List[AnalyzedJob] = []
+    target_domain_token = clean_domain or board.slug
+    for idx, raw_job in enumerate(unique_raw_jobs):
+        all_analyzed.append(
+            analyze_job(raw_job, company_name=company_name, domain=target_domain_token)
+        )
+        # Віддаємо керування event loop кожні 10 вакансій, щоб не блокувати інші домени
+        if (idx + 1) % 10 == 0:
+            await asyncio.sleep(0)
+
     matched = _filter_analyzed_jobs(
         all_analyzed,
         department_filter=department_filter,
@@ -382,7 +388,7 @@ async def main() -> None:
         posted_within_days: int = max(0, int(actor_input.get("postedWithinDays") or 0))
         max_jobs_per_company: int = max(1, min(1000, int(actor_input.get("maxJobsPerCompany") or 150)))
         include_full_description: bool = bool(actor_input.get("includeFullDescription") or False)
-        max_concurrency: int = max(1, min(15, int(actor_input.get("maxConcurrency") or 6)))
+        max_concurrency: int = max(1, min(8, int(actor_input.get("maxConcurrency") or 6)))
         proxy_input: Dict[str, Any] = actor_input.get("proxyConfiguration") or {}
 
         targets: List[Tuple[Optional[str], Optional[str]]] = []
