@@ -1,5 +1,6 @@
 import asyncio
 import os
+import time
 from collections import Counter
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -7,7 +8,7 @@ from aiohttp import web
 from apify import Actor
 from curl_cffi.requests import AsyncSession
 
-from .ats_clients import ATSBoardResult, RawJob
+from .ats_clients import ATSBoardResult, RawJob, RequestTelemetry
 from .ats_discovery import (
     derive_company_name_from_domain,
     discover_and_fetch_ats,
@@ -19,15 +20,10 @@ from .schemas import build_company_record, build_job_record
 
 EVENT_COMPANY_ENRICHED = "company-enriched"
 EVENT_JOB_EXTRACTED = "job-extracted"
-TARGET_TIMEOUT_SECONDS: float = 60.0
+TARGET_TIMEOUT_SECONDS: float = 90.0
 
 
 async def _safe_charge(event_name: str, count: int = 1) -> Tuple[int, bool]:
-    """
-    Безпечно викликає Actor.charge() для Pay-per-Event монетизації.
-    Повертає (charged_count, limit_reached).
-    Не падає, якщо актор запущено без налаштованого PPE-прайсингу.
-    """
     if count <= 0:
         return (0, False)
     try:
@@ -41,7 +37,6 @@ async def _safe_charge(event_name: str, count: int = 1) -> Tuple[int, bool]:
 
 
 def _deduplicate_raw_jobs(jobs: Sequence[RawJob]) -> List[RawJob]:
-    """Прибирає дублікати вакансій за job_id або job_url."""
     unique: List[RawJob] = []
     seen: Set[str] = set()
     for job in jobs:
@@ -60,7 +55,6 @@ def _filter_analyzed_jobs(
     tech_keywords_filter: Sequence[str],
     posted_within_days: int,
 ) -> List[AnalyzedJob]:
-    """Фільтрує проаналізовані вакансії за датою, відділами та ключовими технологіями."""
     dept_norm = {d.strip().lower() for d in department_filter if d and d.strip() and d.strip().lower() != "all"}
     tech_norm = {t.strip().lower() for t in tech_keywords_filter if t and t.strip()}
 
@@ -99,11 +93,8 @@ async def _process_target(
     max_jobs_per_company: int,
     include_full_description: bool,
     proxy_url: Optional[str],
+    telemetry: Optional[RequestTelemetry] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
-    """
-    Обробляє одну компанію (домен або прямий ATS URL).
-    Повертає (records_for_dataset, company_summary_meta).
-    """
     clean_domain = normalize_domain(domain or "")
     board = await discover_and_fetch_ats(
         session,
@@ -111,6 +102,7 @@ async def _process_target(
         ats_url=ats_url,
         max_jobs=max_jobs_per_company,
         proxy_url=proxy_url,
+        telemetry=telemetry,
     )
 
     if board.company_name:
@@ -133,6 +125,7 @@ async def _process_target(
             "jobs": 0,
             "techs": [],
             "billable": False,
+            "error": board.error,
         }
         if output_mode == "per_company":
             rec = build_company_record(
@@ -154,7 +147,6 @@ async def _process_target(
         all_analyzed.append(
             analyze_job(raw_job, company_name=company_name, domain=target_domain_token)
         )
-        # Віддаємо керування event loop кожні 10 вакансій, щоб не блокувати інші домени
         if (idx + 1) % 10 == 0:
             await asyncio.sleep(0)
 
@@ -194,6 +186,7 @@ async def _process_target(
                 "jobs": len(records),
                 "techs": all_techs,
                 "billable": len(records) > 0,
+                "error": board.error,
             },
         )
 
@@ -215,6 +208,7 @@ async def _process_target(
             "jobs": max(board.total_jobs_on_board, len(all_analyzed)),
             "techs": all_techs,
             "billable": len(all_analyzed) > 0,
+            "error": board.error,
         },
     )
 
@@ -224,11 +218,14 @@ def _build_summary_markdown(
     total_targets: int,
     output_mode: str,
     total_dataset_items: int,
+    duration_sec: float,
     status_counts: Counter[str],
     provider_counts: Counter[str],
     discovery_counts: Counter[str],
     tech_counts: Counter[str],
     charged_events: Counter[str],
+    telemetry: RequestTelemetry,
+    unprocessed_targets: List[Dict[str, Any]],
 ) -> str:
     lines = [
         "# ATS Hiring Signals & JD Tech-Stack Extractor — Run Summary",
@@ -236,6 +233,12 @@ def _build_summary_markdown(
         f"- **Targets processed:** {total_targets}",
         f"- **Output mode:** `{output_mode}`",
         f"- **Total dataset rows pushed:** {total_dataset_items}",
+        f"- **Duration:** {duration_sec:.1f}s",
+        "",
+        "## HTTP Telemetry",
+        f"- **Total HTTP requests:** {telemetry.requests_total}",
+        f"- **Retries:** {telemetry.retries_total}",
+        f"- **Failed requests:** {telemetry.failed_total}",
         "",
         "## Scan Status Breakdown",
     ]
@@ -258,6 +261,12 @@ def _build_summary_markdown(
     else:
         lines.append("- None")
 
+    if unprocessed_targets:
+        lines.append("")
+        lines.append("## Unprocessed / Empty Targets")
+        for item in unprocessed_targets:
+            lines.append(f"- `{item['target']}` → `{item['status']}` ({item['reason']})")
+
     if charged_events:
         lines.append("")
         lines.append("## Billable Events (Pay-per-Event)")
@@ -276,7 +285,6 @@ def _build_summary_markdown(
 
 
 async def _run_standby_server() -> None:
-    """HTTP-сервер для Apify Standby Mode (миттєві запити з Clay / n8n)."""
     port = int(os.environ.get("ACTOR_STANDBY_PORT", os.environ.get("APIFY_CONTAINER_PORT", "4321")))
 
     async def handle_root(request: web.Request) -> web.Response:
@@ -315,11 +323,12 @@ async def _run_standby_server() -> None:
             posted_days = 0
 
         try:
-            max_jobs = max(1, min(500, int(request.query.get("maxJobsPerCompany", "150"))))
+            max_jobs = max(0, min(2000, int(request.query.get("maxJobsPerCompany", "150"))))
         except ValueError:
             max_jobs = 150
 
         include_full = request.query.get("includeFullDescription", "false").lower() == "true"
+        telemetry = RequestTelemetry()
 
         async with AsyncSession(impersonate="chrome") as session:
             try:
@@ -335,6 +344,7 @@ async def _run_standby_server() -> None:
                         max_jobs_per_company=max_jobs,
                         include_full_description=include_full,
                         proxy_url=None,
+                        telemetry=telemetry,
                     ),
                     timeout=TARGET_TIMEOUT_SECONDS,
                 )
@@ -350,7 +360,9 @@ async def _run_standby_server() -> None:
             else:
                 await _safe_charge(EVENT_JOB_EXTRACTED, len(records))
 
-        return web.json_response({"count": len(records), "items": records})
+        return web.json_response(
+            {"count": len(records), "telemetry": telemetry.to_dict(), "items": records}
+        )
 
     app = web.Application()
     app.router.add_get("/", handle_root)
@@ -375,6 +387,7 @@ async def main() -> None:
             await _run_standby_server()
             return
 
+        started_ts = time.monotonic()
         actor_input: Dict[str, Any] = await Actor.get_input() or {}
 
         raw_domains: List[str] = actor_input.get("domains") or []
@@ -386,7 +399,14 @@ async def main() -> None:
         department_filter: List[str] = actor_input.get("departmentFilter") or []
         tech_keywords_filter: List[str] = actor_input.get("techKeywordsFilter") or []
         posted_within_days: int = max(0, int(actor_input.get("postedWithinDays") or 0))
-        max_jobs_per_company: int = max(1, min(1000, int(actor_input.get("maxJobsPerCompany") or 150)))
+
+        # maxJobsPerCompany = 0 означає повний збір без обмеження (дефолт: 150)
+        raw_max_jobs = actor_input.get("maxJobsPerCompany")
+        if raw_max_jobs is None:
+            max_jobs_per_company = 150
+        else:
+            max_jobs_per_company = max(0, min(5000, int(raw_max_jobs)))
+
         include_full_description: bool = bool(actor_input.get("includeFullDescription") or False)
         max_concurrency: int = max(1, min(8, int(actor_input.get("maxConcurrency") or 6)))
         proxy_input: Dict[str, Any] = actor_input.get("proxyConfiguration") or {}
@@ -419,7 +439,8 @@ async def main() -> None:
 
         Actor.log.info(
             f"Starting ATS extraction for {len(targets)} targets "
-            f"(outputMode={output_mode}, maxConcurrency={max_concurrency}, targetTimeout={int(TARGET_TIMEOUT_SECONDS)}s)."
+            f"(outputMode={output_mode}, maxJobsPerCompany={max_jobs_per_company}, "
+            f"maxConcurrency={max_concurrency}, targetTimeout={int(TARGET_TIMEOUT_SECONDS)}s)."
         )
 
         proxy_config = None
@@ -427,11 +448,13 @@ async def main() -> None:
             proxy_config = await Actor.create_proxy_configuration(actor_proxy_input=proxy_input)
 
         semaphore = asyncio.Semaphore(max_concurrency)
+        telemetry = RequestTelemetry()
         status_counts: Counter[str] = Counter()
         provider_counts: Counter[str] = Counter()
         discovery_counts: Counter[str] = Counter()
         tech_counts: Counter[str] = Counter()
         charged_events: Counter[str] = Counter()
+        unprocessed_targets: List[Dict[str, Any]] = []
         total_pushed = 0
         budget_exhausted = False
 
@@ -457,6 +480,7 @@ async def main() -> None:
                                 max_jobs_per_company=max_jobs_per_company,
                                 include_full_description=include_full_description,
                                 proxy_url=p_url,
+                                telemetry=telemetry,
                             ),
                             timeout=TARGET_TIMEOUT_SECONDS,
                         )
@@ -467,6 +491,16 @@ async def main() -> None:
                             discovery_counts[meta["discovery_method"]] += 1
                         for t in meta["techs"]:
                             tech_counts[t] += 1
+
+                        if meta["status"] != "success":
+                            unprocessed_targets.append(
+                                {
+                                    "target": target_label,
+                                    "status": meta["status"],
+                                    "ats_provider": meta["provider"],
+                                    "reason": meta.get("error") or meta["status"],
+                                }
+                            )
 
                         if records:
                             await Actor.push_data(records)
@@ -495,6 +529,14 @@ async def main() -> None:
                         status_counts["timeout"] += 1
                         discovery_counts["timeout"] += 1
                         err_msg = f"Target processing timed out after {int(TARGET_TIMEOUT_SECONDS)}s"
+                        unprocessed_targets.append(
+                            {
+                                "target": target_label,
+                                "status": "timeout",
+                                "ats_provider": "none",
+                                "reason": err_msg,
+                            }
+                        )
                         Actor.log.warning(f"[{target_label}] {err_msg}")
                         if output_mode == "per_company":
                             clean_dom = normalize_domain(dom or "")
@@ -505,6 +547,7 @@ async def main() -> None:
                                 board_url="",
                                 discovery_method="timeout",
                                 found=False,
+                                coverage_reason="not_found",
                                 error=err_msg,
                             )
                             rec = build_company_record(
@@ -520,22 +563,52 @@ async def main() -> None:
                             total_pushed += 1
                     except Exception as exc:
                         status_counts["error"] += 1
+                        unprocessed_targets.append(
+                            {
+                                "target": target_label,
+                                "status": "error",
+                                "ats_provider": "none",
+                                "reason": str(exc),
+                            }
+                        )
                         Actor.log.error(f"[{target_label}] Unexpected error: {exc}")
 
             await asyncio.gather(*(worker(dom, ats_u) for dom, ats_u in targets))
 
+        duration_sec = round(time.monotonic() - started_ts, 2)
+
         if budget_exhausted:
             Actor.log.warning("Run stopped early because maxTotalChargeUsd budget limit was reached.")
+
+        run_stats = {
+            "targets_total": len(targets),
+            "output_mode": output_mode,
+            "max_jobs_per_company": max_jobs_per_company,
+            "total_dataset_items": total_pushed,
+            "duration_sec": duration_sec,
+            "telemetry": telemetry.to_dict(),
+            "status_breakdown": dict(status_counts),
+            "ats_providers": dict(provider_counts),
+            "discovery_methods": dict(discovery_counts),
+            "unprocessed_targets": unprocessed_targets,
+        }
+        await Actor.set_value("RUN_STATS.json", run_stats)
 
         summary_md = _build_summary_markdown(
             total_targets=len(targets),
             output_mode=output_mode,
             total_dataset_items=total_pushed,
+            duration_sec=duration_sec,
             status_counts=status_counts,
             provider_counts=provider_counts,
             discovery_counts=discovery_counts,
             tech_counts=tech_counts,
             charged_events=charged_events,
+            telemetry=telemetry,
+            unprocessed_targets=unprocessed_targets,
         )
         await Actor.set_value("SUMMARY.md", summary_md, content_type="text/markdown")
-        Actor.log.info(f"Finished! Pushed {total_pushed} items to dataset.")
+        Actor.log.info(
+            f"Finished in {duration_sec}s! Pushed {total_pushed} items | "
+            f"HTTP={telemetry.requests_total} retries={telemetry.retries_total} failed={telemetry.failed_total}"
+        )
