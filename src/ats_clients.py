@@ -541,6 +541,10 @@ async def _fetch_smartrecruiters(
             if len(items) >= target_cap or offset >= total_on_board:
                 break
 
+        # SmartRecruiters повертає 200 OK і totalFound=0 для будь-якого неіснуючого слага
+        if total_on_board == 0 and not items:
+            return ATSBoardResult("smartrecruiters", slug, board_url, found=False, coverage_reason="not_found")
+
         items = items[:target_cap]
         company_name = ""
         if items:
@@ -641,11 +645,26 @@ async def _fetch_recruitee(
                 work_mode = "Remote"
             elif item.get("hybrid") is True:
                 work_mode = "Hybrid"
-            desc_parts = [item.get("description") or "", item.get("requirements") or ""]
+            desc_parts = [
+                item.get("description") or "",
+                item.get("requirements") or "",
+                item.get("benefits") or "",
+            ]
+            sal_obj = item.get("salary")
             sal_min = _safe_float(item.get("min_salary"))
             sal_max = _safe_float(item.get("max_salary"))
             sal_cur = (item.get("salary_currency") or "").upper() or None
             sal_period_raw = str(item.get("salary_period") or "").lower()
+            raw_comp_text = ""
+
+            if isinstance(sal_obj, dict):
+                sal_min = sal_min or _safe_float(sal_obj.get("min"))
+                sal_max = sal_max or _safe_float(sal_obj.get("max"))
+                sal_cur = sal_cur or ((sal_obj.get("currency") or "").upper() or None)
+                sal_period_raw = sal_period_raw or str(sal_obj.get("period") or "").lower()
+            elif isinstance(sal_obj, str):
+                raw_comp_text = sal_obj.strip()
+
             sal_period = None
             if sal_min or sal_max:
                 if "hour" in sal_period_raw:
@@ -669,6 +688,7 @@ async def _fetch_recruitee(
                     salary_max=sal_max,
                     salary_currency=sal_cur,
                     salary_period=sal_period,
+                    raw_compensation_text=raw_comp_text,
                 )
             )
         truncated, reason = _resolve_coverage_meta(len(raw_jobs), total_on_board, max_jobs)
