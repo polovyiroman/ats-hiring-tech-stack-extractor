@@ -75,10 +75,14 @@ CUSTOMER_NOISE_BEFORE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Негативний контекст для омонімічних абревіатур
+# Негативний контекст для омонімічних абревіатур (SAP security clearance, PHP Philippine Peso)
 TECH_NEGATIVE_CONTEXT: Dict[str, re.Pattern[str]] = {
     "SAP": re.compile(
         r"\b(?:sci|ts/sci|clearance|collateral|special\s+access|reinvestigation|classified|top\s+secret|an\s+sap\s+company)\b",
+        re.IGNORECASE,
+    ),
+    "PHP": re.compile(
+        r"₱|\bpesos?\b|\bphilippine\b|\d[\d,.\s]*\s*php\b|\bphp\s*\d[\d,.]*",
         re.IGNORECASE,
     ),
 }
@@ -143,6 +147,12 @@ PAST_EXPERIENCE_BEFORE_RE = re.compile(
     r"background\s+in|history\s+of|\bled\s+a\b|have\s+led|previously\s+(?:led|built|migrated)|"
     r"you'?ve\s+(?:built|led|migrated|implemented)|plus\s+if\s+you|bonus\s+if\s+you|"
     r"accreditations?|certifications?)\b",
+    re.IGNORECASE,
+)
+
+# Заперечення перед проєктним тригером (напр. "This is not a greenfield build")
+NEGATION_BEFORE_RE = re.compile(
+    r"\b(?:not\s+(?:a|an|the)|isn'?t\s+(?:a|an)|no\s+longer|never\s+(?:a|an)|non[- ])\s*$",
     re.IGNORECASE,
 )
 
@@ -597,7 +607,10 @@ def _detect_buying_intents(
     for code, pattern, relevance in BUYING_INTENT_RULES:
         for m in pattern.finditer(combined_text):
             before_window = combined_text[max(0, m.start() - 110) : m.start()]
+            immediate_before = combined_text[max(0, m.start() - 25) : m.start()]
             after_window = combined_text[m.end() : min(len(combined_text), m.end() + 45)]
+            if NEGATION_BEFORE_RE.search(immediate_before):
+                continue
             if PAST_EXPERIENCE_BEFORE_RE.search(before_window):
                 continue
             if re.search(r"\b(?:accreditations?|certifications?)\b", after_window, re.IGNORECASE):
@@ -622,7 +635,10 @@ def _detect_buying_intents(
 def _detect_active_migration_intent(combined_text: str) -> Tuple[bool, str]:
     for m in INTENT_MIGRATION_RE.finditer(combined_text):
         before_window = combined_text[max(0, m.start() - 110) : m.start()]
+        immediate_before = combined_text[max(0, m.start() - 25) : m.start()]
         after_window = combined_text[m.end() : min(len(combined_text), m.end() + 45)]
+        if NEGATION_BEFORE_RE.search(immediate_before):
+            continue
         if PAST_EXPERIENCE_BEFORE_RE.search(before_window):
             continue
         if re.search(r"\b(?:accreditations?|certifications?)\b", after_window, re.IGNORECASE):
