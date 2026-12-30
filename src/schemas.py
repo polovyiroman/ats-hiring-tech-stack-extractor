@@ -3,7 +3,13 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .ats_clients import ATSBoardResult
-from .jd_analyzer import MENTION_PRIORITY, AnalyzedJob, TechMention, is_posted_within_days
+from .jd_analyzer import (
+    MENTION_PRIORITY,
+    AnalyzedJob,
+    BuyingIntentMatch,
+    TechMention,
+    is_posted_within_days,
+)
 
 
 def _utc_now() -> datetime:
@@ -19,13 +25,6 @@ def _compute_hiring_velocity_tier(
     jobs_14d: int,
     velocity_14d_pct: float,
 ) -> str:
-    """
-    Прозора методика hiring_velocity_tier (поєднує абсолютний темп і відносну швидкість):
-    - None: 0 відкритих вакансій
-    - Aggressive: >= 10 нових за 14д АБО (>= 5 нових за 14д І (velocity >= 20% АБО >= 50 відкритих))
-    - Active: >= 3 нових за 14д АБО >= 10 відкритих вакансій
-    - Selective: 1..9 відкритих вакансій та < 3 нових за 14д
-    """
     if open_jobs_total <= 0:
         return "None"
     if jobs_14d >= 10 or (jobs_14d >= 5 and (velocity_14d_pct >= 20.0 or open_jobs_total >= 50)):
@@ -36,7 +35,6 @@ def _compute_hiring_velocity_tier(
 
 
 def _pick_sample_job(jobs: Sequence[AnalyzedJob]) -> AnalyzedJob:
-    """Обирає найсвіжішу вакансію зі списку як доказовий приклад."""
     return max(
         jobs,
         key=lambda j: (j.posted_dt.timestamp() if j.posted_dt else 0.0, len(j.mentioned_technologies)),
@@ -63,11 +61,7 @@ def _compute_hiring_signals(
     velocity_tier: str,
     remote_share_pct: float,
 ) -> Tuple[List[str], List[Dict[str, Any]]]:
-    """
-    Повертає (список активних кодів hiring_signals, повний список signal_evidence).
-    Прострочені ('expired', >90 днів) сигнали не потрапляють до hiring_signals,
-    але залишаються у signal_evidence зі статусом 'expired' для прозорості.
-    """
+    """Повертає сигнали активності найму (hiring_signals, signal_evidence)."""
     signals: List[str] = []
     evidence: List[Dict[str, Any]] = []
     if not analyzed_jobs:
@@ -112,7 +106,6 @@ def _compute_hiring_signals(
             item["evidence_snippet"] = extra_snippet
         evidence.append(item)
 
-    # 1. Marketing leader / Marketing roles
     mkt_leaders = [
         j for j in analyzed_jobs if j.department == "Marketing" and j.seniority_level in leader_levels
     ]
@@ -126,14 +119,8 @@ def _compute_hiring_signals(
             mkt_leaders,
         )
     elif mkt_all:
-        add_signal(
-            "HIRING_MARKETING_ROLES",
-            "medium",
-            f"Hiring {len(mkt_all)} marketing role(s)",
-            mkt_all,
-        )
+        add_signal("HIRING_MARKETING_ROLES", "medium", f"Hiring {len(mkt_all)} marketing role(s)", mkt_all)
 
-    # 2. RevOps
     revops_jobs = [j for j in analyzed_jobs if j.department == "RevOps"]
     if revops_jobs:
         sample = _pick_sample_job(revops_jobs)
@@ -144,7 +131,6 @@ def _compute_hiring_signals(
             revops_jobs,
         )
 
-    # 3. Data & Analytics
     data_jobs = [j for j in analyzed_jobs if j.department == "Data & Analytics"]
     if data_jobs:
         sample = _pick_sample_job(data_jobs)
@@ -155,7 +141,6 @@ def _compute_hiring_signals(
             data_jobs,
         )
 
-    # 4. Sales / GTM
     gtm_jobs = [j for j in analyzed_jobs if j.department == "Sales / GTM"]
     if gtm_jobs:
         add_signal(
@@ -165,7 +150,6 @@ def _compute_hiring_signals(
             gtm_jobs,
         )
 
-    # 5. Security & IT
     sec_jobs = [j for j in analyzed_jobs if j.department == "Security & IT"]
     if sec_jobs:
         sample = _pick_sample_job(sec_jobs)
@@ -176,19 +160,6 @@ def _compute_hiring_signals(
             sec_jobs,
         )
 
-    # 6. Active migration / greenfield project
-    mig_jobs = [j for j in analyzed_jobs if j.has_migration_intent]
-    if mig_jobs:
-        sample = _pick_sample_job(mig_jobs)
-        add_signal(
-            "MIGRATION_OR_GREENFIELD_PROJECT",
-            "high",
-            f"Active migration, rollout, or greenfield build described in {len(mig_jobs)} JD(s)",
-            mig_jobs,
-            extra_snippet=sample.migration_evidence_snippet,
-        )
-
-    # 7. Remote-first hiring
     remote_jobs = [j for j in analyzed_jobs if j.work_mode == "Remote"]
     if remote_share_pct >= 50.0 and len(analyzed_jobs) >= 3 and remote_jobs:
         add_signal(
@@ -199,7 +170,6 @@ def _compute_hiring_signals(
             apply_decay=False,
         )
 
-    # 8. Aggressive expansion (тільки при поєднанні обсягу й свіжої динаміки)
     if velocity_tier == "Aggressive":
         add_signal(
             "AGGRESSIVE_EXPANSION",
@@ -210,6 +180,59 @@ def _compute_hiring_signals(
         )
 
     return (signals, evidence)
+
+
+def _compute_buying_intent_signals(
+    analyzed_jobs: Sequence[AnalyzedJob],
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """
+    Формує окремий доказовий блок buying_intent_signals (лише проєктні тригери з цитатою).
+    Якщо доказів немає — повертає ('insufficient_evidence', []).
+    """
+    grouped: Dict[str, List[Tuple[AnalyzedJob, BuyingIntentMatch]]] = {}
+    for job in analyzed_jobs:
+        for bi in job.buying_intents:
+            grouped.setdefault(bi.signal, []).append((job, bi))
+
+    if not grouped:
+        return ("insufficient_evidence", [])
+
+    now = _utc_now()
+    intent_records: List[Dict[str, Any]] = []
+    has_active_or_stale = False
+
+    for code, pairs in grouped.items():
+        best_job, best_bi = max(
+            pairs,
+            key=lambda p: p[0].posted_dt.timestamp() if p[0].posted_dt else 0.0,
+        )
+        age_days: Optional[int] = None
+        if best_job.posted_dt is not None:
+            age_days = max(0, int((now - best_job.posted_dt).total_seconds() // 86400))
+
+        base_conf = "high" if len(pairs) >= 2 else "high"
+        final_conf, status = _classify_signal_recency(base_conf, age_days)
+        if status != "expired":
+            has_active_or_stale = True
+
+        intent_records.append(
+            {
+                "signal": code,
+                "signal_status": status,
+                "confidence": final_conf,
+                "commercial_relevance": best_bi.commercial_relevance,
+                "buying_intent_confirmed": False,
+                "matching_jobs_count": len(pairs),
+                "sample_job_title": best_bi.job_title,
+                "sample_posted_at": best_bi.posted_at,
+                "sample_age_days": age_days,
+                "sample_job_url": best_bi.job_url,
+                "evidence_snippet": best_bi.snippet,
+            }
+        )
+
+    status_label = "detected" if has_active_or_stale else "insufficient_evidence"
+    return (status_label, intent_records)
 
 
 def build_job_record(
@@ -232,8 +255,24 @@ def build_job_record(
             "mention_type": m.mention_type,
             "confidence": m.confidence,
             "evidence_snippet": m.snippet,
+            "sample_job_title": m.job_title,
+            "sample_job_url": m.job_url,
         }
         for m in job.tech_mentions.values()
+    ]
+
+    confirmed_job_tech = [m.tech for m in job.tech_mentions.values() if m.mention_type == "currently_used"]
+
+    buying_intent_list = [
+        {
+            "signal": bi.signal,
+            "commercial_relevance": bi.commercial_relevance,
+            "buying_intent_confirmed": False,
+            "evidence_snippet": bi.snippet,
+            "job_url": bi.job_url,
+            "posted_at": bi.posted_at,
+        }
+        for bi in job.buying_intents
     ]
 
     record: Dict[str, Any] = {
@@ -254,11 +293,13 @@ def build_job_record(
         "salary_max": job.salary_max,
         "salary_currency": job.salary_currency,
         "salary_period": job.salary_period,
+        "salary_type": job.salary_type,
+        "salary_raw_text": job.salary_raw_text,
+        "confirmed_tech_stack": confirmed_job_tech,
         "mentioned_technologies": job.mentioned_technologies,
-        "tech_stack_by_category": job.tech_by_category,
         "tech_stack_details": tech_details,
-        "has_migration_or_greenfield_intent": job.has_migration_intent,
-        "migration_evidence_snippet": job.migration_evidence_snippet or None,
+        "buying_intent_status": "detected" if buying_intent_list else "insufficient_evidence",
+        "buying_intent_signals": buying_intent_list,
         "posted_at": job.raw.posted_at,
         "job_url": job.raw.job_url,
         "description_snippet": snippet,
@@ -279,7 +320,7 @@ def build_company_record(
     scan_status: str,
     error: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Формує доказовий агрегований запис для режиму outputMode='per_company' (Clay / RevOps)."""
+    """Формує доказовий агрегований запис для режиму outputMode='per_company'."""
     jobs_analyzed = len(all_analyzed_jobs)
     open_jobs_total = max(board.total_jobs_on_board, jobs_analyzed) if board.found else 0
     jobs_coverage_pct = (
@@ -296,14 +337,14 @@ def build_company_record(
     hiring_departments = dict(dept_counts.most_common())
 
     tech_freq: Counter[str] = Counter()
-    tech_by_category: Dict[str, List[str]] = {}
+    detected_by_category: Dict[str, List[str]] = {}
     best_mention_by_tech: Dict[str, TechMention] = {}
 
     for job in matched_jobs:
         for tech in job.mentioned_technologies:
             tech_freq[tech] += 1
         for cat, techs in job.tech_by_category.items():
-            bucket = tech_by_category.setdefault(cat, [])
+            bucket = detected_by_category.setdefault(cat, [])
             for t in techs:
                 if t not in bucket:
                     bucket.append(t)
@@ -328,12 +369,14 @@ def build_company_record(
     for tech in detected_tech_stack:
         m = best_mention_by_tech[tech]
         count = tech_freq[tech]
-        if m.mention_type == "internal_stack":
+        if m.mention_type == "currently_used":
             final_conf = "high"
             confirmed_tech_stack.append(tech)
             confirmed_tech_stack_by_category.setdefault(m.category, []).append(tech)
-        elif m.mention_type == "candidate_skill":
+        elif m.mention_type == "required":
             final_conf = "high" if count >= 4 else "medium"
+        elif m.mention_type == "preferred":
+            final_conf = "medium"
         else:
             final_conf = "medium" if count >= 3 else "low"
 
@@ -386,6 +429,8 @@ def build_company_record(
         remote_share_pct,
     )
 
+    buying_intent_status, buying_intent_signals = _compute_buying_intent_signals(matched_jobs)
+
     sorted_jobs = sorted(
         matched_jobs,
         key=lambda j: (j.posted_dt.timestamp() if j.posted_dt else 0.0, len(j.mentioned_technologies)),
@@ -399,6 +444,11 @@ def build_company_record(
             "seniority_level": j.seniority_level,
             "work_mode": j.work_mode,
             "location": j.raw.location_raw,
+            "salary_min": j.salary_min,
+            "salary_max": j.salary_max,
+            "salary_currency": j.salary_currency,
+            "salary_period": j.salary_period,
+            "salary_type": j.salary_type,
             "posted_at": j.raw.posted_at,
             "job_url": j.raw.job_url,
         }
@@ -417,6 +467,8 @@ def build_company_record(
         "open_jobs_total": open_jobs_total,
         "jobs_analyzed": jobs_analyzed,
         "jobs_coverage_pct": jobs_coverage_pct,
+        "jobs_truncated": board.truncated if board.found else False,
+        "coverage_reason": board.coverage_reason if board.found else "not_found",
         "jobs_matched_filters": jobs_matched_filters,
         "jobs_posted_last_14d": jobs_14d,
         "hiring_velocity_14d_pct": velocity_14d_pct,
@@ -425,10 +477,12 @@ def build_company_record(
         "confirmed_tech_stack": confirmed_tech_stack,
         "confirmed_tech_stack_by_category": confirmed_tech_stack_by_category,
         "detected_tech_stack": detected_tech_stack,
-        "tech_stack_by_category": tech_by_category,
+        "detected_tech_stack_by_category": detected_by_category,
         "tech_stack_details": tech_stack_details,
         "hiring_signals": hiring_signals,
         "signal_evidence": signal_evidence,
+        "buying_intent_status": buying_intent_status,
+        "buying_intent_signals": buying_intent_signals,
         "salary_min_usd": salary_min_usd,
         "salary_max_usd": salary_max_usd,
         "salary_jobs_count": salary_jobs_count,
